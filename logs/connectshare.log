@@ -1,0 +1,37 @@
+2026-07-28 17:00:39,325 | INFO     | MainThread      | ConnectShare | Starting ConnectShare
+2026-07-28 17:00:39,470 | ERROR    | MainThread      | ConnectShare | Fatal error in ConnectShare GUI
+Traceback (most recent call last):
+  File "C:\Users\AASHWIN\connectshare\main.py", line 47, in main
+    app = ConnectShareApp(base_dir=base_dir, config_manager=config_manager)
+  File "C:\Users\AASHWIN\connectshare\gui\app.py", line 20, in __init__
+    super().__init__()
+    ~~~~~~~~~~~~~~~~^^
+  File "C:\Program Files\Python313\Lib\tkinter\__init__.py", line 2459, in __init__
+    self.tk = _tkinter.create(screenName, baseName, className, interactive, wantobjects, useTk, sync, use)
+              ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+_tkinter.TclError: Can't find a usable init.tcl in the following directories: 
+    {C:/Program Files/Python313/lib/tcl8.6} {C:/Program Files/lib/tcl8.6} C:/lib/tcl8.6 {C:/Program Files/library} C:/library C:/tcl8.6.14/library C:/tcl8.6.14/library
+
+
+
+This probably means that Tcl wasn't installed properly.
+
+2026-07-28 17:00:39,497 | INFO     | MainThread      | ConnectShare | ConnectShare shut down
+2026-07-28 17:14:49,043 | INFO     | MainThread      | ConnectShare | Starting ConnectShare
+2026-07-28 17:14:49,230 | INFO     | MainThread      | ConnectShare.Discovery | Discovery started on 192.168.1.49 (broadcast 192.168.1.255), port 52526
+2026-07-28 17:14:49,231 | INFO     | MainThread      | ConnectShare.PeerServer | PeerServer listening on :52525
+2026-07-28 17:17:34,065 | INFO     | MainThread      | ConnectShare.Discovery | Discovery stopped
+2026-07-28 17:17:34,066 | INFO     | MainThread      | ConnectShare.PeerServer | PeerServer stopped
+2026-07-28 17:17:34,080 | INFO     | MainThread      | ConnectShare | ConnectShare shut down
+2026-07-28 18:34:14,453 | INFO     | MainThread      | ConnectShare | Starting ConnectShare
+2026-07-28 18:34:15,124 | INFO     | MainThread      | ConnectShare.Discovery | Discovery started on 192.168.1.49 (broadcast 192.168.1.255), port 52526
+2026-07-28 18:34:15,126 | INFO     | MainThread      | ConnectShare.PeerServer | PeerServer listening on :52525
+2026-07-28 18:34:42,223 | INFO     | MainThread      | ConnectShare.Discovery | Discovery stopped
+2026-07-28 18:34:42,225 | INFO     | MainThread      | ConnectShare.PeerServer | PeerServer stopped
+2026-07-28 18:34:42,248 | INFO     | MainThread      | ConnectShare | ConnectShare shut down
+2026-07-28 18:34:52,230 | INFO     | MainThread      | ConnectShare | Starting ConnectShare
+2026-07-28 18:34:52,525 | INFO     | MainThread      | ConnectShare.Discovery | Discovery started on 192.168.1.49 (broadcast 192.168.1.255), port 52526
+2026-07-28 18:34:52,527 | INFO     | MainThread      | ConnectShare.PeerServer | PeerServer listening on :52525
+2026-07-28 18:39:24,069 | INFO     | MainThread      | ConnectShare.Discovery | Discovery stopped
+2026-07-28 18:39:24,070 | INFO     | MainThread      | ConnectShare.PeerServer | PeerServer stopped
+2026-07-28 18:39:24,118 | INFO     | MainThread      | ConnectShare | ConnectShare shut down

@@ -1,0 +1,14 @@
+{
+    "device_id": "a1356e3e-e767-4492-8a20-79bb7f2a2ffa",
+    "username": "User",
+    "device_name": "MyDevice",
+    "tcp_port": 52525,
+    "discovery_port": 52526,
+    "download_folder": "C:\\Users\\AASHWIN\\ConnectShare_Downloads",
+    "theme": "dark",
+    "network_password": "connectshare",
+    "chunk_size_bytes": 1048576,
+    "broadcast_interval_sec": 3.0,
+    "peer_timeout_sec": 10.0,
+    "max_concurrent_transfers": 3
+}
