@@ -71,6 +71,13 @@ def _parse_args(base_dir: Path) -> argparse.Namespace:
     parser.add_argument("--discovery-port", type=int, help="Override UDP discovery port")
     parser.add_argument("--local-test", action="store_true",
                         help="Enable localhost loopback discovery announcements for same-machine testing")
+    parser.add_argument("--enable-web", action="store_true",
+                        help="Start the optional FastAPI Mobile Bridge on launch (off by default)")
+    parser.add_argument("--web-port", type=int, default=8080,
+                        help="Mobile Bridge HTTP port (default: 8080)")
+    parser.add_argument("--web-host", help="Override Mobile Bridge bind host "
+                                           "(default: 127.0.0.1 with --local-test, else 0.0.0.0)")
+    parser.add_argument("--web-token", help="Override the ephemeral Mobile Bridge pairing token")
     parser.add_argument("--data-dir", help="Directory for logs/history (isolates instances on one machine)")
     parser.add_argument("--download-dir", help="Override download folder")
     return parser.parse_args()
@@ -141,6 +148,7 @@ def main() -> None:
         # when launching isolated test instances.
         config_manager.apply_overrides(**overrides)
 
+    web_host = args.web_host or ("127.0.0.1" if args.local_test else "0.0.0.0")
     try:
         from gui.app import ConnectShareApp
         app = ConnectShareApp(
@@ -148,6 +156,10 @@ def main() -> None:
             config_manager=config_manager,
             data_dir=data_dir,
             local_test=args.local_test,
+            web_enabled=args.enable_web,
+            web_port=args.web_port,
+            web_host=web_host,
+            web_token=args.web_token,
         )
         app.mainloop()
     except Exception as exc:

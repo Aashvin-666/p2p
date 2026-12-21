@@ -292,3 +292,49 @@ class TransferCard(ctk.CTkFrame):
                 return f"{size:.1f} {unit}"
             size /= 1024
         return f"{size:.1f} PB"
+
+
+class BridgePill(ctk.CTkFrame):
+    """Compact top-bar pill: status dot + clickable Mobile Link label."""
+
+    def __init__(self, master, command: Optional[Callable[[], None]] = None, **kwargs):
+        super().__init__(
+            master, fg_color=COLORS["card"], corner_radius=999,
+            border_width=1, border_color=COLORS["border"], **kwargs
+        )
+        self._dot = StatusDot(self, color=COLORS["muted"], size=9)
+        self._dot.pack(side="left", padx=(10, 4), pady=6)
+        self._button = ctk.CTkButton(
+            self, text="MOBILE LINK", width=104, height=28, font=mono_font(9, "bold"),
+            fg_color=COLORS["card"], hover_color=COLORS["card_hover"],
+            border_width=0, command=command,
+        )
+        self._button.pack(side="left", pady=2)
+        self._count = ctk.CTkLabel(self, text="", font=mono_font(9, "bold"), text_color=COLORS["online"])
+        self._count.pack(side="left", padx=(0, 10))
+
+    def set_state(self, active: bool, clients: int = 0) -> None:
+        self._dot.set_color(COLORS["online"] if active else COLORS["muted"])
+        self._count.configure(text=(str(clients) if active else ""))
+
+
+def build_qr_image(url: str):
+    """Build a high-contrast QR image (Tk-free; safe to call in tests).
+
+    Uses a white quiet zone so phone cameras can scan it reliably.  The
+    ``qrcode`` dependency is imported lazily so importing the GUI never
+    fails just because the optional web companion extras are missing.
+    """
+    from PIL import Image  # local import keeps module import light
+    import qrcode
+
+    qr = qrcode.QRCode(
+        version=None,
+        error_correction=qrcode.constants.ERROR_CORRECT_M,
+        box_size=6,
+        border=3,
+    )
+    qr.add_data(url)
+    qr.make(fit=True)
+    image = qr.make_image(fill_color="black", back_color="white")
+    return image.convert("RGB")

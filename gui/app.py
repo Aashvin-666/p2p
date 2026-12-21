@@ -18,8 +18,9 @@ from chat.chat_manager import ChatManager
 from discovery.peer_discovery import PeerDiscovery, PeerInfo
 from encryption.crypto_manager import CryptoManager
 from file_transfer.transfer_manager import TransferManager, TransferStatus
-from gui.components import MessageBubble, PeerCard, Pill, RadarWidget, StatusDot, TransferCard
+from gui.components import BridgePill, MessageBubble, PeerCard, Pill, RadarWidget, StatusDot, TransferCard, build_qr_image
 from gui.theme import COLORS, ui_font, mono_font
+from mobile_bridge.events import EventHub
 from networking.peer_server import PeerServer
 from utils.helpers import get_local_ip
 from utils.logger import HistoryStore
@@ -45,7 +46,9 @@ def _ui(size=11, weight="normal"):
 
 
 class ConnectShareApp(*_DND_BASE):
-    def __init__(self, base_dir: Path, config_manager, data_dir: Path | None = None, local_test: bool = False) -> None:
+    def __init__(self, base_dir: Path, config_manager, data_dir: Path | None = None,
+                 local_test: bool = False, web_enabled: bool = False, web_port: int = 8080,
+                 web_host: str | None = None, web_token: str | None = None) -> None:
         ctk.set_appearance_mode("dark")
         super().__init__()
 
@@ -55,6 +58,10 @@ class ConnectShareApp(*_DND_BASE):
         self.cfg = config_manager.config
         self.logger = logging.getLogger("ConnectShare.GUI")
         self._local_test = local_test
+        self._web_enabled = bool(web_enabled)
+        self._web_port = int(web_port)
+        self._web_host = web_host
+        self._web_token = web_token
 
         self._dnd_ready = False
         if _DND_IMPORT_OK and TkinterDnD is not None:
@@ -74,6 +81,14 @@ class ConnectShareApp(*_DND_BASE):
 
         self._closing = False
         self._event_queue: queue.Queue[tuple[str, dict]] = queue.Queue()
+        # The hub fans the exact same events out to the GUI queue and the
+        # optional web bridge.  Manager callbacks stay unchanged.
+        self._bridge_hub = EventHub()
+        self._bridge_hub.set_gui_callback(self._enqueue_event_direct)
+        self._bridge: object | None = None
+        self._bridge_modal: object | None = None
+        self._bridge_modal_after: object | None = None
+        self._qr_image: object | None = None
         self._selected_peer_id: str | None = None
         self._peers: dict[str, PeerInfo] = {}
         self._transfer_tasks: dict[str, dict] = {}
@@ -150,6 +165,9 @@ class ConnectShareApp(*_DND_BASE):
         self._refresh_peer_list()
         self._set_status(f"Online • TCP {self.cfg.tcp_port} • UDP {self.cfg.discovery_port}", tone="ok")
         self._safe_after(100, self._process_event_queue)
+        if self._web_enabled:
+            # Opt-in failure must never take down the desktop app.
+            self._safe_after(0, self._start_bridge)
 
     # ------------------------------------------------------------------
     # Window / icon
@@ -254,6 +272,8 @@ class ConnectShareApp(*_DND_BASE):
         enc = ctk.CTkFrame(right, fg_color=COLORS["accent_2_tint"], corner_radius=999, border_width=1, border_color="#3A2D7A")
         enc.pack(side="left", padx=(0, 10))
         ctk.CTkLabel(enc, text="🔒 ENCRYPTED", font=_ui(10, "bold"), text_color="#C9BEFF").pack(padx=10, pady=5)
+        self._bridge_pill = BridgePill(right, command=self._open_mobile_link)
+        self._bridge_pill.pack(side="left", padx=(0, 10))
         ctk.CTkButton(right, text="Settings", width=78, height=30, font=_ui(11), fg_color=COLORS["card"],
                       hover_color=COLORS["card_hover"], border_width=1, border_color=COLORS["border"], command=self._open_settings).pack(side="left")
 
@@ -441,6 +461,17 @@ class ConnectShareApp(*_DND_BASE):
             return None
 
     def _enqueue_event(self, event_type: str, payload: dict) -> None:
+        """Single event entry point used by all manager callbacks.
+
+        Existing GUI delivery is unchanged (queue -> Tk thread); the hub
+        additionally fans the event out to the web bridge subscribers.
+        """
+        if self._closing:
+            return
+        self._bridge_hub.publish(event_type, payload)
+
+    def _enqueue_event_direct(self, event_type: str, payload: dict) -> None:
+        """Hub callback: thread-safe queue write, never touches Tk widgets."""
         if self._closing:
             return
         try:
@@ -473,6 +504,20 @@ class ConnectShareApp(*_DND_BASE):
                 self._safe_after(80, self._process_event_queue)
 
     def _handle_event(self, event_type: str, payload: dict) -> None:
+        if event_type == "bridge_state":
+            self._refresh_mobile_ui()
+            return
+        if event_type == "status":
+            # Web-bridge status notices appear in the HUD.  Do not call
+            # _set_status with publishing enabled here (would loop).
+            if payload.get("from_bridge"):
+                self._set_status(str(payload.get("message", "")),
+                                 str(payload.get("tone", "info")), _publish=False)
+            return
+        if event_type == "auth_error":
+            reason = payload.get("reason") or payload.get("message") or "Security notice"
+            self._set_status(str(reason), tone="warn", auto_clear_ms=5000, _publish=False)
+            return
         if event_type == "peer_update":
             self._peers = payload.get("peers", {})
             self._refresh_peer_list()
@@ -785,7 +830,8 @@ class ConnectShareApp(*_DND_BASE):
         except Exception:
             self._set_status(f"Could not open folder: {path}", tone="error")
 
-    def _set_status(self, message: str, tone: str = "info", auto_clear_ms: int | None = None):
+    def _set_status(self, message: str, tone: str = "info", auto_clear_ms: int | None = None,
+                    _publish: bool = True):
         if not self._is_alive():
             return
         color = {
@@ -810,6 +856,8 @@ class ConnectShareApp(*_DND_BASE):
         if auto_clear_ms:
             self._toast_after_id = self._safe_after(auto_clear_ms, lambda: self._set_status(
                 f"Online • TCP {self.cfg.tcp_port} • UDP {self.cfg.discovery_port}", "ok"))
+        if _publish:
+            self._bridge_hub.publish("status", {"message": message, "tone": tone})
 
     def _toggle_right_panel(self):
         if not self._is_alive():
@@ -826,6 +874,294 @@ class ConnectShareApp(*_DND_BASE):
             self._right_panel_visible = True
             self._toggle_right_btn.configure(text="Hide")
             self._set_status("Transfer vault restored.", tone="info", auto_clear_ms=1500)
+
+    # ------------------------------------------------------------------
+    # Mobile Bridge / Mobile Link HUD
+    # ------------------------------------------------------------------
+    def _ensure_bridge(self):
+        if self._bridge is not None:
+            return self._bridge
+        from mobile_bridge.server import MobileBridge  # lazy: optional extra
+
+        host = self._web_host or ("127.0.0.1" if self._local_test else "0.0.0.0")
+        bridge = MobileBridge(
+            cfg=self.cfg,
+            discovery=self._discovery,
+            chat_manager=self._chat_manager,
+            transfer_manager=self._transfer_manager,
+            data_dir=self.data_dir,
+            hub=self._bridge_hub,
+            host=host,
+            port=self._web_port,
+            local_test=self._local_test,
+            token=self._web_token,
+        )
+        # State changes originate on HTTP/background threads; marshal through
+        # the GUI queue like every other backend event.
+        bridge.set_state_listener(lambda: self._bridge_hub.publish("bridge_state", {}))
+        self._bridge = bridge
+        return bridge
+
+    def _refresh_mobile_ui(self):
+        if not self._is_alive():
+            return
+        bridge = self._bridge
+        active = bool(bridge is not None and bridge.is_running)
+        clients = bridge.connected_clients() if active else 0
+        try:
+            self._bridge_pill.set_state(active, clients)
+        except (tk.TclError, Exception):
+            return
+        if self._bridge_modal is not None:
+            self._safe_after(0, self._refresh_mobile_modal)
+
+    def _start_bridge(self):
+        try:
+            bridge = self._ensure_bridge()
+            bridge.start()
+            self._set_status(f"Mobile Link active: {bridge.web_url}", tone="ok", auto_clear_ms=6000)
+        except Exception as exc:
+            message = str(exc)
+            self._set_status(f"Mobile Link could not start: {message}", tone="error", auto_clear_ms=9000)
+            self.logger.warning("Mobile bridge start failed: %s", message)
+            if self._bridge_modal is not None:
+                self._safe_after(0, lambda: self._set_modal_error(message))
+        self._safe_after(0, self._refresh_mobile_ui)
+
+    def _stop_bridge(self):
+        bridge = self._bridge
+        if bridge is None:
+            return
+        try:
+            bridge.stop()
+            self._set_status("Mobile Link stopped.", tone="warn", auto_clear_ms=4000)
+        except Exception as exc:
+            self.logger.exception("Mobile bridge stop failed")
+            self._set_status(f"Mobile Link stop failed: {exc}", tone="error", auto_clear_ms=7000)
+        self._safe_after(0, self._refresh_mobile_ui)
+
+    def _set_modal_error(self, message: str):
+        if self._bridge_modal is None:
+            return
+        label = getattr(self, "_wl_error", None)
+        if label is None:
+            return
+        try:
+            label.configure(text=message or "")
+        except (tk.TclError, Exception):
+            pass
+
+    def _open_mobile_link(self):
+        if not self._is_alive():
+            return
+        win = self._bridge_modal
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_force()
+                    self._refresh_mobile_modal()
+                    return
+            except (tk.TclError, Exception):
+                self._bridge_modal = None
+
+        win = ctk.CTkToplevel(self)
+        win.title("Mobile Link")
+        win.geometry("520x660")
+        win.minsize(460, 560)
+        win.configure(fg_color=COLORS["panel"])
+        win.transient(self)
+        win.grab_set()
+        self._bridge_modal = win
+        self._wl_token_revealed = False
+        try:
+            win.protocol("WM_DELETE_WINDOW", self._close_mobile_modal)
+        except (tk.TclError, Exception):
+            pass
+
+        header = ctk.CTkFrame(win, fg_color="transparent")
+        header.pack(fill="x", padx=20, pady=(18, 4))
+        ctk.CTkLabel(header, text="MOBILE LINK", font=_ui(20, "bold"), text_color=COLORS["text"]).pack(anchor="w")
+        ctk.CTkLabel(header, text="Phone companion over this Wi-Fi • no app install needed",
+                     font=_ui(11), text_color=COLORS["text_secondary"]).pack(anchor="w", pady=(2, 0))
+
+        self._wl_error = ctk.CTkLabel(win, text="", font=_ui(10), text_color="#FCA5A5", wraplength=460, justify="left")
+        self._wl_error.pack(fill="x", padx=20, pady=(6, 0))
+
+        controls = ctk.CTkFrame(win, fg_color=COLORS["card"], corner_radius=12)
+        controls.pack(fill="x", padx=20, pady=10)
+        self._wl_toggle = ctk.CTkButton(
+            controls, text="Start bridge", width=130, height=36, font=_ui(12, "bold"),
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"], text_color="#04242B",
+            command=lambda: self._safe_after(0, self._start_bridge if not self._bridge_running() else self._stop_bridge),
+        )
+        self._wl_toggle.pack(side="left", padx=12, pady=12)
+        self._wl_clients = ctk.CTkLabel(controls, text="Connected phones: 0", font=_mono(10), text_color=COLORS["text_secondary"])
+        self._wl_clients.pack(side="left", padx=6)
+        ctk.CTkLabel(controls, text="Windows Firewall: allow inbound TCP %d on Private networks" % self._web_port,
+                     font=_ui(9), text_color=COLORS["muted"], wraplength=270, justify="left").pack(side="left", padx=(6, 12), pady=12)
+
+        self._wl_url = ctk.CTkLabel(win, text="", font=_mono(11), text_color=COLORS["accent"], wraplength=470)
+        self._wl_url.pack(fill="x", padx=20, pady=(0, 4))
+        self._wl_warn = ctk.CTkLabel(win, text="", font=_ui(10, "bold"), text_color=COLORS["pending"],
+                                    wraplength=470, justify="left")
+        self._wl_warn.pack(fill="x", padx=20, pady=(0, 8))
+
+        qr_box = ctk.CTkFrame(win, fg_color="white", corner_radius=12)
+        qr_box.pack(padx=20, pady=(0, 10))
+        self._wl_qr_label = ctk.CTkLabel(qr_box, text="QR appears when the bridge is running",
+                                        font=_ui(11), text_color="#0B1220", image=None)
+        self._wl_qr_label.pack(padx=10, pady=10)
+
+        token_box = ctk.CTkFrame(win, fg_color=COLORS["card"], corner_radius=12)
+        token_box.pack(fill="x", padx=20, pady=(0, 10))
+        ctk.CTkLabel(token_box, text="PAIRING TOKEN", font=_mono(9, "bold"), text_color=COLORS["muted"]).pack(anchor="w", padx=12, pady=(10, 2))
+        token_row = ctk.CTkFrame(token_box, fg_color="transparent")
+        token_row.pack(fill="x", padx=8, pady=(0, 8))
+        self._wl_token_label = ctk.CTkLabel(token_row, text="—", font=_mono(13, "bold"), text_color=COLORS["text"])
+        self._wl_token_label.pack(side="left", padx=6, fill="x", expand=True)
+        self._wl_reveal = ctk.CTkButton(token_row, text="Reveal", width=66, height=30, font=_ui(10),
+                                       fg_color=COLORS["card_hover"], command=lambda: self._safe_after(0, self._toggle_token_reveal))
+        self._wl_reveal.pack(side="left", padx=4)
+        btns = ctk.CTkFrame(token_box, fg_color="transparent")
+        btns.pack(fill="x", padx=8, pady=(0, 10))
+        ctk.CTkButton(btns, text="Copy Link", height=34, font=_ui(11), fg_color=COLORS["accent_tint"],
+                      text_color=COLORS["accent"], command=lambda: self._safe_after(0, self._copy_web_link)).pack(side="left", padx=4, fill="x", expand=True)
+        ctk.CTkButton(btns, text="Regenerate Token", height=34, font=_ui(11), fg_color="#3A1E24",
+                      text_color="#FCA5A5", command=lambda: self._safe_after(0, self._regenerate_web_token)).pack(side="left", padx=4, fill="x", expand=True)
+
+        note = ctk.CTkLabel(win, text="Scan the QR with Android Chrome / Samsung Internet on the same Wi-Fi. "
+                                     "Pairing closes automatically after use; the network password is never shared.",
+                            font=_ui(10), text_color=COLORS["muted"], wraplength=470, justify="left")
+        note.pack(fill="x", padx=20, pady=(0, 12))
+
+        self._refresh_mobile_modal()
+        self._schedule_modal_tick()
+
+    def _bridge_running(self) -> bool:
+        return bool(self._bridge is not None and self._bridge.is_running)
+
+    def _schedule_modal_tick(self):
+        if self._bridge_modal_after is not None:
+            try:
+                self.after_cancel(self._bridge_modal_after)
+            except (tk.TclError, Exception):
+                pass
+        self._bridge_modal_after = self._safe_after(1000, self._tick_mobile_modal)
+
+    def _tick_mobile_modal(self):
+        self._bridge_modal_after = None
+        if self._bridge_modal is None:
+            return
+        self._refresh_mobile_modal()
+        self._schedule_modal_tick()
+
+    def _close_mobile_modal(self):
+        win = self._bridge_modal
+        self._bridge_modal = None
+        if self._bridge_modal_after is not None:
+            try:
+                self.after_cancel(self._bridge_modal_after)
+            except (tk.TclError, Exception):
+                pass
+            self._bridge_modal_after = None
+        if win is not None:
+            try:
+                win.grab_release()
+            except (tk.TclError, Exception):
+                pass
+            try:
+                win.destroy()
+            except (tk.TclError, Exception):
+                pass
+        self._qr_image = None
+
+    def _refresh_mobile_modal(self):
+        win = self._bridge_modal
+        if win is None:
+            return
+        try:
+            if not win.winfo_exists():
+                self._bridge_modal = None
+                return
+        except (tk.TclError, Exception):
+            self._bridge_modal = None
+            return
+
+        bridge = self._bridge
+        active = self._bridge_running()
+        try:
+            if active and bridge is not None:
+                self._wl_url.configure(text=bridge.web_url + ("  · LOOPBACK ONLY" if bridge.mode == "local-test" else ""))
+                self._wl_warn.configure(text=(
+                    "Warning: only 127.0.0.1 was detected — a phone on Wi-Fi cannot reach "
+                    "this address. Start with --web-host 0.0.0.0 on a LAN."
+                    if bridge.lan_ip == "127.0.0.1" else ""
+                ))
+                self._wl_clients.configure(text=f"Connected phones: {bridge.connected_clients()}")
+                self._wl_toggle.configure(text="Stop bridge", fg_color=COLORS["error"],
+                                          hover_color="#B91C1C", text_color="#FFFFFF")
+                try:
+                    image = build_qr_image(bridge.pair_url)
+                    photo = ctk.CTkImage(light_image=image, dark_image=image, size=(240, 240))
+                    self._qr_image = photo  # keep a strong reference
+                    self._wl_qr_label.configure(image=photo, text="")
+                except Exception as exc:
+                    self._wl_qr_label.configure(image=None, text="QR unavailable: %s" % exc)
+                    self._set_modal_error("QR generation failed: %s" % exc)
+                token = bridge.token
+            else:
+                self._wl_url.configure(text="Bridge is OFF — press Start bridge, then pair your phone")
+                self._wl_warn.configure(text="")
+                self._wl_clients.configure(text="Connected phones: 0")
+                self._wl_toggle.configure(text="Start bridge", fg_color=COLORS["accent"],
+                                          hover_color=COLORS["accent_hover"], text_color="#04242B")
+                self._wl_qr_label.configure(image=None, text="QR appears when the bridge is running")
+                self._qr_image = None
+                token = ""
+            self._wl_token_label.configure(text=self._display_token(token))
+            self._wl_reveal.configure(text="Hide" if getattr(self, "_wl_token_revealed", False) else "Reveal")
+        except (tk.TclError, Exception):
+            return
+
+    def _display_token(self, token: str) -> str:
+        if not token:
+            return "—"
+        if getattr(self, "_wl_token_revealed", False):
+            return token
+        if len(token) <= 10:
+            return "••••••••"
+        return f"{token[:4]}••••••••{token[-4:]}"
+
+    def _toggle_token_reveal(self):
+        self._wl_token_revealed = not getattr(self, "_wl_token_revealed", False)
+        self._refresh_mobile_modal()
+
+    def _copy_web_link(self):
+        if not self._bridge_running():
+            self._set_modal_error("Start the bridge before copying a pairing link.")
+            return
+        link = self._bridge.pair_url
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(link)
+            self._set_modal_error("")
+            self._set_status("Mobile pairing link copied to clipboard.", tone="ok", auto_clear_ms=3500)
+        except (tk.TclError, Exception) as exc:
+            self._set_modal_error(f"Could not copy: {exc}")
+
+    def _regenerate_web_token(self):
+        bridge = self._bridge
+        if bridge is None:
+            bridge = self._ensure_bridge()
+        try:
+            bridge.regenerate_token()
+            self._set_modal_error("")
+            self._set_status("Pairing token regenerated; old phone sessions were closed.",
+                             tone="warn", auto_clear_ms=6000)
+        except Exception as exc:
+            self._set_modal_error(f"Could not regenerate token: {exc}")
+        self._refresh_mobile_ui()
 
     def _open_settings(self):
         if not self._is_alive():
@@ -916,6 +1252,18 @@ class ConnectShareApp(*_DND_BASE):
                 self._toast_after_id = None
         except Exception:
             pass
+        try:
+            self._close_mobile_modal()
+        except Exception:
+            pass
+        try:
+            if self._bridge is not None:
+                self._bridge.stop()
+        except Exception:
+            try:
+                self.logger.exception("Error stopping mobile bridge")
+            except Exception:
+                pass
         try:
             if self._radar:
                 self._radar.stop()
