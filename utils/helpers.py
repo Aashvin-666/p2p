@@ -33,9 +33,14 @@ def get_local_ip() -> str:
 
 
 def get_broadcast_address(local_ip: str) -> str:
-    """Best-effort /24 broadcast address derived from the local IP."""
+    """Best-effort broadcast address derived from the local IP."""
+    if not local_ip or local_ip.startswith("127."):
+        return "255.255.255.255"
+
     parts = local_ip.split(".")
     if len(parts) == 4:
+        if parts[0] == "169" and parts[1] == "254":
+            return "255.255.255.255"
         return ".".join(parts[:3] + ["255"])
     return "255.255.255.255"
 

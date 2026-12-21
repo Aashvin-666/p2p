@@ -89,6 +89,7 @@ class PeerDiscovery:
 
         self._listen_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self._listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._listen_sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
         self._listen_sock.bind(("", self._discovery_port))
         self._listen_sock.settimeout(1.0)
 
@@ -141,6 +142,7 @@ class PeerDiscovery:
             try:
                 message = json.dumps(payload).encode("utf-8")
                 self._broadcast_sock.sendto(message, (self._broadcast_addr, self._discovery_port))
+                self._broadcast_sock.sendto(message, ("127.0.0.1", self._discovery_port))
             except OSError as exc:
                 logger.debug("Broadcast send failed: %s", exc)
             self._stop_event.wait(self._broadcast_interval)
@@ -165,11 +167,15 @@ class PeerDiscovery:
             if not peer_id or peer_id == self._device_id:
                 continue  # ignore our own broadcast
 
+            peer_ip = addr[0]
+            if peer_ip == "127.0.0.1":
+                peer_ip = "127.0.0.1"
+
             peer = PeerInfo(
                 peer_id=peer_id,
                 username=msg.get("username", "Unknown"),
                 device_name=msg.get("device_name", "Unknown"),
-                ip=addr[0],
+                ip=peer_ip,
                 tcp_port=int(msg.get("tcp_port", 0)),
                 last_seen=time.time(),
                 status="online",

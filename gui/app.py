@@ -4,6 +4,7 @@ import logging
 import queue
 import threading
 import tkinter as tk
+import uuid
 from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 
@@ -38,9 +39,10 @@ class ConnectShareApp(tk.Tk):
         history_dir = self.base_dir / "history"
         self._history_store = HistoryStore(history_dir)
         self._crypto = CryptoManager(self.cfg.network_password)
+        self._runtime_device_id = f"{self.cfg.device_id}-{uuid.uuid4().hex[:8]}"
 
         self._discovery = PeerDiscovery(
-            device_id=self.cfg.device_id,
+            device_id=self._runtime_device_id,
             username=self.cfg.username,
             device_name=self.cfg.device_name,
             tcp_port=self.cfg.tcp_port,
@@ -51,7 +53,7 @@ class ConnectShareApp(tk.Tk):
         )
 
         self._chat_manager = ChatManager(
-            device_id=self.cfg.device_id,
+            device_id=self._runtime_device_id,
             username=self.cfg.username,
             device_name=self.cfg.device_name,
             crypto=self._crypto,
@@ -61,7 +63,7 @@ class ConnectShareApp(tk.Tk):
         )
 
         self._transfer_manager = TransferManager(
-            device_id=self.cfg.device_id,
+            device_id=self._runtime_device_id,
             username=self.cfg.username,
             device_name=self.cfg.device_name,
             crypto=self._crypto,
@@ -76,7 +78,7 @@ class ConnectShareApp(tk.Tk):
         self._server = PeerServer(
             host="",
             port=self.cfg.tcp_port,
-            device_id=self.cfg.device_id,
+            device_id=self._runtime_device_id,
             crypto=self._crypto,
             on_chat_connection=self._chat_manager.handle_inbound_connection,
             on_file_connection=self._transfer_manager.handle_incoming_offer,
@@ -258,7 +260,7 @@ class ConnectShareApp(tk.Tk):
         if not text:
             return
         self.message_entry.delete(0, tk.END)
-        threading.Thread(target=self._chat_manager.send_message, args=(self._selected_peer_id, text), daemon=True).start()
+        self._chat_manager.send_message(self._selected_peer_id, text)
 
     def _send_file(self) -> None:
         if not self._selected_peer_id:

@@ -1,7 +1,7 @@
 {
     "device_id": "a1356e3e-e767-4492-8a20-79bb7f2a2ffa",
-    "username": "User",
-    "device_name": "MyDevice",
+    "username": "alice",
+    "device_name": "laptop alice",
     "tcp_port": 52525,
     "discovery_port": 52526,
     "download_folder": "C:\\Users\\AASHWIN\\ConnectShare_Downloads",

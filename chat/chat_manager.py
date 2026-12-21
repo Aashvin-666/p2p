@@ -59,11 +59,21 @@ class ChatManager:
     # Outgoing
     # ------------------------------------------------------------------ #
     def send_message(self, peer_id: str, text: str) -> bool:
-        """Encrypt and send a chat message to peer_id. Returns success flag."""
+        """Queue chat sending on a background thread so UI stays responsive."""
+        worker = threading.Thread(
+            target=self._send_message_worker,
+            args=(peer_id, text),
+            name=f"ChatSend-{peer_id}",
+            daemon=True,
+        )
+        worker.start()
+        return True
+
+    def _send_message_worker(self, peer_id: str, text: str) -> None:
         sock = self._get_or_open_connection(peer_id)
         if sock is None:
             self._on_event("error", {"message": f"Could not reach peer {peer_id}"})
-            return False
+            return
 
         try:
             encrypted = self._crypto.encrypt_text(text)
@@ -76,12 +86,11 @@ class ChatManager:
             logger.warning("Failed to send message to %s: %s", peer_id, exc)
             self._drop_connection(peer_id)
             self._on_event("error", {"message": f"Failed to send message: {exc}"})
-            return False
+            return
 
         message = ChatMessage.create(peer_id, self._username, text, "outgoing")
         self._history.append(peer_id, message.to_dict())
         self._on_event("chat_message", message.to_dict())
-        return True
 
     def send_typing(self, peer_id: str) -> None:
         with self._lock:
