@@ -61,6 +61,7 @@ class TransferTask:
     status: str = TransferStatus.QUEUED
     error_message: str = ""
     password: Optional[str] = None
+    created_at: float = field(default_factory=lambda: __import__("time").time())
 
     pause_event: threading.Event = field(default_factory=threading.Event)
     cancel_event: threading.Event = field(default_factory=threading.Event)
@@ -88,6 +89,7 @@ class TransferTask:
             "eta_sec": self.eta_sec,
             "status": self.status,
             "error_message": self.error_message,
+            "created_at": self.created_at,
         }
 
 
@@ -129,7 +131,12 @@ class TransferManager:
             self._on_event("error", {"message": "Peer is offline or unknown"})
             return ""
 
-        size = file_path.stat().st_size
+        try:
+            size = file_path.stat().st_size
+        except OSError as exc:
+            self._on_event("error", {"message": f"Cannot read file: {exc}"})
+            return ""
+
         task = TransferTask(
             task_id=str(uuid.uuid4()),
             direction="send",
@@ -159,7 +166,13 @@ class TransferManager:
     def _run_send(self, task: TransferTask, peer: PeerInfo) -> None:
         from file_transfer.file_sender import send_file_worker  # local import avoids cycle
 
+        sock = None
         with self._concurrency:
+            if task.cancel_event.is_set():
+                task.status = TransferStatus.CANCELLED
+                task.error_message = "Cancelled before start"
+                self._emit(task, final=True)
+                return
             task.status = TransferStatus.ACTIVE
             self._emit(task)
             try:
@@ -173,50 +186,99 @@ class TransferManager:
                     crypto=self._crypto,
                     file_meta=self._build_offer_meta(task),
                 )
-            except ConnectionError as exc:
+            except (ConnectionError, OSError, TimeoutError) as exc:
                 task.status = TransferStatus.FAILED
                 task.error_message = str(exc)
-                self._emit(task)
+                self._emit(task, final=True)
                 return
 
             try:
                 send_file_worker(task, sock, self._chunk_size, on_progress=lambda: self._emit(task))
-            except Exception:
+                if task.status not in (TransferStatus.FAILED, TransferStatus.CANCELLED, TransferStatus.REJECTED):
+                    task.status = TransferStatus.COMPLETED
+            except Exception as exc:
                 logger.exception("Send failed for task %s", task.task_id)
-                task.status = TransferStatus.FAILED
-                task.error_message = "Unexpected error during send"
+                if task.cancel_event.is_set():
+                    task.status = TransferStatus.CANCELLED
+                    task.error_message = "Cancelled"
+                else:
+                    task.status = TransferStatus.FAILED
+                    task.error_message = str(exc) or "Unexpected error during send"
             finally:
-                sock.close()
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
                 self._emit(task, final=True)
 
     def _build_offer_meta(self, task: TransferTask) -> dict:
-        return {
+        meta = {
             "file_name": task.file_name,
             "relative_path": task.relative_path,
             "total_size": task.total_size,
             "chunk_size": self._chunk_size,
             "protected": bool(task.password),
-            "password_hash": CryptoManager.hash_password(task.password) if task.password else "",
         }
+        if task.password:
+            # NOTE: per-file password protection is not negotiated in UI yet.
+            meta["password_hash"] = CryptoManager.hash_password(task.password)
+        return meta
 
     # ------------------------------------------------------------------ #
     # Incoming transfers (invoked from PeerServer via App wiring)
     # ------------------------------------------------------------------ #
+    def _safe_destination(self, relative_path: str, file_name: str) -> Path:
+        base = self._download_folder.resolve()
+        rel = Path(relative_path or file_name)
+        # Normalize and prevent path traversal / absolute paths.
+        parts = []
+        for part in rel.parts:
+            if part in ("", "."):
+                continue
+            if part == "..":
+                continue
+            # Drop drive/root markers from weird inputs.
+            if ":" in part or part in ("\\", "/"):
+                continue
+            parts.append(part)
+        safe_rel = Path(*parts) if parts else Path(Path(file_name).name or "received_file")
+        if rel.is_absolute():
+            safe_rel = Path(safe_rel.name)
+        dest = (base / safe_rel).resolve()
+        try:
+            dest.relative_to(base)
+        except ValueError:
+            dest = (base / safe_rel.name).resolve()
+        return dest
+
     def handle_incoming_offer(self, peer_id: str, username: str, file_meta: dict, sock: socket.socket) -> None:
         from file_transfer.file_receiver import receive_file_worker  # local import avoids cycle
 
-        rel_path = file_meta.get("relative_path") or file_meta.get("file_name", "unnamed")
-        dest_path = (self._download_folder / rel_path).resolve()
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        file_name = str(file_meta.get("file_name") or "unnamed")
+        rel_path = str(file_meta.get("relative_path") or file_name)
+        try:
+            total_size = int(file_meta.get("total_size", 0))
+        except (TypeError, ValueError):
+            total_size = 0
+        if total_size < 0:
+            total_size = 0
+
+        dest_path = self._safe_destination(rel_path, file_name)
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            dest_path = (self._download_folder / Path(file_name).name).resolve()
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
 
         task = TransferTask(
             task_id=str(uuid.uuid4()),
             direction="recv",
             peer_id=peer_id,
             peer_name=username,
-            file_name=file_meta.get("file_name", "unnamed"),
+            file_name=file_name,
             local_path=dest_path,
-            total_size=int(file_meta.get("total_size", 0)),
+            total_size=total_size,
             relative_path=rel_path,
         )
         self._register(task)
@@ -226,12 +288,21 @@ class TransferManager:
         try:
             receive_file_worker(task, sock, file_meta, self._crypto,
                                  on_progress=lambda: self._emit(task))
-        except Exception:
+            if task.status not in (TransferStatus.FAILED, TransferStatus.CANCELLED, TransferStatus.REJECTED):
+                task.status = TransferStatus.COMPLETED
+        except Exception as exc:
             logger.exception("Receive failed for task %s", task.task_id)
-            task.status = TransferStatus.FAILED
-            task.error_message = "Unexpected error during receive"
+            if task.cancel_event.is_set():
+                task.status = TransferStatus.CANCELLED
+                task.error_message = "Cancelled"
+            else:
+                task.status = TransferStatus.FAILED
+                task.error_message = str(exc) or "Unexpected error during receive"
         finally:
-            sock.close()
+            try:
+                sock.close()
+            except OSError:
+                pass
             self._emit(task, final=True)
 
     # ------------------------------------------------------------------ #
@@ -265,6 +336,15 @@ class TransferManager:
         with self._lock:
             return dict(self._tasks)
 
+    def shutdown(self) -> None:
+        # Best-effort cancellation of active tasks.
+        with self._lock:
+            tasks = list(self._tasks.values())
+        for task in tasks:
+            if task.status in (TransferStatus.ACTIVE, TransferStatus.PAUSED, TransferStatus.QUEUED):
+                task.cancel_event.set()
+                task.pause_event.set()
+
     # ------------------------------------------------------------------ #
     def _register(self, task: TransferTask) -> None:
         with self._lock:
@@ -275,7 +355,10 @@ class TransferManager:
         self._on_event("transfer_update", task.to_dict())
         if final and task.status in (TransferStatus.COMPLETED, TransferStatus.FAILED,
                                       TransferStatus.CANCELLED, TransferStatus.REJECTED):
-            self._history.append(f"transfers_{task.peer_id}", {
-                **task.to_dict(),
-                "local_path": str(task.local_path),
-            })
+            try:
+                self._history.append(f"transfers_{task.peer_id}", {
+                    **task.to_dict(),
+                    "local_path": str(task.local_path),
+                })
+            except Exception:
+                logger.exception("Failed to persist transfer history for %s", task.task_id)

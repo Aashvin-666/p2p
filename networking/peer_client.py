@@ -30,6 +30,7 @@ def open_connection(
     device_name: str,
     crypto: CryptoManager,
     file_meta: Optional[Dict[str, Any]] = None,
+    timeout: float = CONNECT_TIMEOUT_SEC,
 ) -> socket.socket:
     """
     Dial a peer, perform the HELLO/auth handshake, and return the
@@ -39,7 +40,7 @@ def open_connection(
     can surface a clean error to the GUI.
     """
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.settimeout(CONNECT_TIMEOUT_SEC)
+    sock.settimeout(timeout)
     try:
         sock.connect((ip, port))
     except OSError as exc:
@@ -60,13 +61,17 @@ def open_connection(
     try:
         send_json(sock, hello)
         response = recv_json(sock)
-    except ProtocolError as exc:
+    except (ProtocolError, OSError, TimeoutError) as exc:
         sock.close()
         raise ConnectionError(f"Handshake failed with {ip}:{port} - {exc}") from exc
 
     if response.get("type") != MsgType.HELLO_OK.value:
+        reason = response.get("reason", "rejected")
         sock.close()
-        raise ConnectionError(f"Peer {ip}:{port} rejected connection: {response.get('reason')}")
+        # Make common auth failure explicit for UI/logs.
+        if reason == "auth_failed":
+            raise ConnectionError(f"Peer {ip}:{port} rejected connection: wrong network password")
+        raise ConnectionError(f"Peer {ip}:{port} rejected connection: {reason}")
 
     sock.settimeout(None)  # switch to blocking mode for the session
     logger.info("Connected to peer %s:%d for purpose=%s", ip, port, purpose)

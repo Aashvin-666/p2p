@@ -25,7 +25,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Callable, Dict, Optional
 
-from utils.helpers import get_broadcast_address, get_local_ip
+from utils.helpers import get_broadcast_targets, get_local_ip
 
 logger = logging.getLogger("ConnectShare.Discovery")
 
@@ -57,6 +57,7 @@ class PeerDiscovery:
         broadcast_interval_sec: float = 3.0,
         peer_timeout_sec: float = 10.0,
         on_update: Optional[PeerUpdateCallback] = None,
+        local_test: bool = False,
     ) -> None:
         self._device_id = device_id
         self._username = username
@@ -66,13 +67,16 @@ class PeerDiscovery:
         self._broadcast_interval = broadcast_interval_sec
         self._peer_timeout = peer_timeout_sec
         self._on_update = on_update
+        self._local_test = local_test
 
         self._local_ip = get_local_ip()
-        self._broadcast_addr = get_broadcast_address(self._local_ip)
+        self._broadcast_targets = get_broadcast_targets(self._local_ip, include_loopback=local_test)
+        self._broadcast_addr = ", ".join(self._broadcast_targets) if self._broadcast_targets else "<none>"
 
         self._peers: Dict[str, PeerInfo] = {}
         self._lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._last_bcast_error: dict[str, float] = {}
 
         self._broadcast_sock: Optional[socket.socket] = None
         self._listen_sock: Optional[socket.socket] = None
@@ -101,8 +105,8 @@ class PeerDiscovery:
         for t in self._threads:
             t.start()
 
-        logger.info("Discovery started on %s (broadcast %s), port %d",
-                    self._local_ip, self._broadcast_addr, self._discovery_port)
+        logger.info("Discovery started on %s (broadcast %s), port %d, local_test=%s",
+                    self._local_ip, self._broadcast_addr, self._discovery_port, self._local_test)
 
     def stop(self) -> None:
         self._stop_event.set()
@@ -139,13 +143,36 @@ class PeerDiscovery:
             "tcp_port": self._tcp_port,
         }
         while not self._stop_event.is_set():
+            targets = list(self._broadcast_targets)
+            # Refresh targets occasionally? keep simple: compute once at start; local-test uses explicit loopback.
+            if not targets:
+                # Nothing to broadcast to (e.g., only loopback and not in local-test). Sleep quietly.
+                self._stop_event.wait(self._broadcast_interval)
+                continue
             try:
                 message = json.dumps(payload).encode("utf-8")
-                self._broadcast_sock.sendto(message, (self._broadcast_addr, self._discovery_port))
-                self._broadcast_sock.sendto(message, ("127.0.0.1", self._discovery_port))
-            except OSError as exc:
-                logger.debug("Broadcast send failed: %s", exc)
+            except Exception:
+                logger.exception("Failed to encode discovery announcement")
+                self._stop_event.wait(self._broadcast_interval)
+                continue
+
+            for target in targets:
+                try:
+                    self._broadcast_sock.sendto(message, (target, self._discovery_port))
+                except OSError as exc:
+                    self._log_broadcast_error(target, exc)
             self._stop_event.wait(self._broadcast_interval)
+
+    def _log_broadcast_error(self, target: str, exc: OSError) -> None:
+        # Rate-limit repeated errors per target to avoid log flooding when offline/VPN/down.
+        now = time.monotonic()
+        key = f"{target}:{getattr(exc, 'winerror', None) or getattr(exc, 'errno', None) or type(exc).__name__}"
+        last = self._last_bcast_error.get(key, 0.0)
+        if now - last >= 30.0:
+            self._last_bcast_error[key] = now
+            logger.warning("Discovery broadcast to %s failed: %s", target, exc)
+        else:
+            logger.debug("Discovery broadcast to %s failed (suppressed): %s", target, exc)
 
     def _listen_loop(self) -> None:
         while not self._stop_event.is_set():
@@ -168,15 +195,19 @@ class PeerDiscovery:
                 continue  # ignore our own broadcast
 
             peer_ip = addr[0]
-            if peer_ip == "127.0.0.1":
-                peer_ip = "127.0.0.1"
+            try:
+                peer_tcp_port = int(msg.get("tcp_port", 0))
+            except (TypeError, ValueError):
+                continue
+            if not (1 <= peer_tcp_port <= 65535):
+                continue
 
             peer = PeerInfo(
                 peer_id=peer_id,
-                username=msg.get("username", "Unknown"),
-                device_name=msg.get("device_name", "Unknown"),
+                username=str(msg.get("username", "Unknown")),
+                device_name=str(msg.get("device_name", "Unknown")),
                 ip=peer_ip,
-                tcp_port=int(msg.get("tcp_port", 0)),
+                tcp_port=peer_tcp_port,
                 last_seen=time.time(),
                 status="online",
             )

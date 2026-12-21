@@ -76,10 +76,16 @@ class ConfigManager:
 
     def update(self, **kwargs: Any) -> None:
         """Update one or more fields and persist immediately."""
+        self.apply_overrides(**kwargs)
+        self.save()
+
+    def apply_overrides(self, **kwargs: Any) -> None:
+        """Update fields in memory only (no disk write). Used for CLI overrides."""
         for key, value in kwargs.items():
             if hasattr(self._config, key):
                 setattr(self._config, key, value)
-        self.save()
+        if "download_folder" in kwargs:
+            Path(self._config.download_folder).mkdir(parents=True, exist_ok=True)
 
     def save(self) -> None:
         self._config_path.parent.mkdir(parents=True, exist_ok=True)
