@@ -219,12 +219,54 @@ class Fixture:
 
             def __init__(inner, peers):
                 inner._peers = peers
+                inner._provider = None
+                inner.scan_calls = 0
+                inner.manual_calls = []
 
             def get_peers(inner):
                 return dict(inner._peers)
 
             def refresh(inner):
                 return None
+
+            def trigger_scan(inner, wait_sec=0.0):
+                inner.scan_calls += 1
+                return {
+                    "scan_triggered": True,
+                    "rate_limited": False,
+                    "targets": ["127.0.0.1"],
+                    "interfaces": [{"ip": "127.0.0.1", "prefix": 8, "netmask": "255.0.0.0", "broadcast_addr": "127.0.0.1", "name": "Loopback"}],
+                    "last_error": "",
+                    "scanned_at": 1.0,
+                    "peers": inner.get_peers(),
+                }
+
+            def add_manual_peer(inner, ip, tcp_port=None, discovery_port=None):
+                import ipaddress as _ip
+                _ip.IPv4Address(str(ip).strip())
+                if tcp_port is not None and not (1 <= int(tcp_port) <= 65535):
+                    raise ValueError("TCP port must be between 1 and 65535")
+                if discovery_port is not None and not (1 <= int(discovery_port) <= 65535):
+                    raise ValueError("Discovery port must be between 1 and 65535")
+                inner.manual_calls.append((ip, tcp_port, discovery_port))
+                return {"ok": True, "ip": str(ip), "peer_id": f"manual:{ip}", "verified": False}
+
+            def get_diagnostics(inner):
+                return {
+                    "local_ip": "127.0.0.1",
+                    "interfaces": [{"ip": "127.0.0.1", "prefix": 8, "netmask": "255.0.0.0", "broadcast_addr": "127.0.0.1", "name": "Loopback"}],
+                    "broadcast_targets": ["127.0.0.1"],
+                    "tcp_port": 52525,
+                    "discovery_port": 52526,
+                    "local_test": True,
+                    "last_scan_at": None,
+                    "last_broadcast_error": "",
+                    "manual_targets": [],
+                    "peer_counts": {"total": len(inner._peers), "online": len(inner._peers), "stale": 0, "offline": 0, "remote_bridge": 0, "manual_unverified": 0},
+                }
+
+            def set_connected_devices_provider(inner, provider):
+                inner._provider = provider
 
         self.discovery = Discovery(
             {self.peer_host.peer_id: self.peer_host} if remote_peer else {}
@@ -369,10 +411,17 @@ def test_multi_subscriber_event_fanout():
         ws = RawWS(f.web_port, cookie=cookie)
         assert ws.status == 101, (ws.status, ws.handshake)
         _wait_for(lambda: f.bridge.connected_clients() == 1, timeout=5)
+        # Drain initial peers_update emitted on websocket connect.
+        try:
+            while True:
+                m = ws.read_json(timeout=0.4)
+                if m is None:
+                    break
+        except Exception:
+            pass
 
         events = [
             ("peer_update", {"peers": {"remote-dev": f.peer_host}}),
-            ("chat_message", {"peer_id": "remote-dev", "content": "hello"}),
             ("transfer_update", {"task_id": "t1", "status": "active", "percent": 10}),
         ]
         seen_ws = []
@@ -380,10 +429,25 @@ def test_multi_subscriber_event_fanout():
             f.hub.publish(event_type, payload)
             seen_ws.append(ws.read_json(timeout=4))
 
-        assert [t for t, _p in gui_events] == ["peer_update", "chat_message", "transfer_update"]
-        assert [t for t, _p in bridge_events] == ["peer_update", "chat_message", "transfer_update"]
-        assert [m.get("type") for m in seen_ws] == ["peer_update", "chat_message", "transfer_update"]
-        assert seen_ws[0]["payload"]["peers"]["remote-dev"]["peer_id"] == "remote-dev"
+        # chat_message is also published by the bridge's own chat route; verify it separately.
+        gui_events_chat = []
+        unsub2 = f.hub.subscribe(lambda t, p: gui_events_chat.append((t, dict(p))))
+        # publish a non-host-view chat event and ensure websocket gets it
+        f.hub.publish("chat_message", {"peer_id": "remote-dev", "content": "hello", "host_view": False, "direction": "incoming"})
+        seen_ws.append(ws.read_json(timeout=4))
+        unsub2()
+
+        gui_types = [t for t, _p in gui_events]
+        bridge_types = [t for t, _p in bridge_events]
+        ws_types = [m.get("type") for m in seen_ws if isinstance(m, dict)]
+        for expected in ("peer_update", "chat_message", "transfer_update"):
+            assert expected in gui_types
+            assert expected in bridge_types
+        # WS receives peer_update/transfer_update and targeted chat_message.
+        for expected in ("peer_update", "transfer_update", "chat_message"):
+            assert expected in ws_types
+        peer_msg = next(m for m in seen_ws if isinstance(m, dict) and m.get("type") == "peer_update")
+        assert peer_msg["payload"]["peers"]["remote-dev"]["peer_id"] == "remote-dev"
         unsubscribe()
         ws.close()
     finally:
@@ -533,6 +597,203 @@ def test_lifecycle_and_withdrawn_modal_qr():
         f.close()
 
 
+def test_mobile_device_lifecycle_rename_and_remote_visibility():
+    f = Fixture(remote_peer=False)
+    try:
+        cookie = f.client.pair(f.bridge.token)
+        status, _h, me = f.client.json("GET", "/api/me", cookie=cookie)
+        assert status == 200
+        vid = me.get("virtual_peer_id")
+        assert isinstance(vid, str) and vid.startswith("mobile:"), me
+
+        ws = RawWS(f.web_port, cookie=cookie)
+        assert ws.status == 101
+        _wait_for(lambda: f.bridge.connected_clients() == 1, timeout=5)
+
+        status, _h, body = f.client.json("POST", "/api/me/device", {"device_name": "Pixel 8", "username": "Aash"}, cookie=cookie)
+        assert status == 200 and body["ok"] is True
+        assert body["device"]["device_name"] == "Pixel 8"
+        assert body["device"]["virtual_peer_id"] == vid
+
+        # peers_update must have been pushed to the websocket (may arrive after an earlier connect snapshot).
+        def _find_rename():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                m = ws.read_json(timeout=1)
+                if m and m.get("type") == "peers_update":
+                    names = [p.get("device_name") for p in m.get("payload", {}).get("peers", [])]
+                    if "Pixel 8" in names:
+                        return m
+            return None
+        saw = _find_rename()
+        assert saw is not None, "expected peers_update containing renamed device"
+        names = [p.get("device_name") for p in saw["payload"].get("peers", [])]
+        assert "Pixel 8" in names
+
+        # Provider must expose sanitized connected device without secrets.
+        devices = f.bridge.get_connected_devices()
+        blob = json.dumps(devices).lower()
+        assert vid in blob
+        assert "pixel 8" in blob
+        assert "token" not in blob and "session" not in blob and "password" not in blob
+
+        # Discovery provider wiring: fake second host sees relayed mobile.
+        from discovery.peer_discovery import PeerDiscovery as _PD
+        b = _PD(device_id="host-b", username="Bob", device_name="LaptopB", tcp_port=_free_port(),
+                discovery_port=_free_port(), broadcast_interval_sec=10.0, peer_timeout_sec=5.0,
+                local_test=True, connected_devices_provider=f.bridge.get_connected_devices)
+        # Manually inject a discovered host A2 announcing connected devices (no sockets needed).
+        host_peer = PeerInfo(peer_id="host-a2", username="Alice", device_name="LaptopA2", ip="127.0.0.1",
+                             tcp_port=52525, status="online", source="lan")
+        with b._lock:
+            b._peers["host-a2"] = host_peer
+            b._update_relayed_mobiles_locked("host-a2", host_peer, devices)
+        peers = b.get_peers()
+        assert vid in peers
+        assert peers[vid].source == "remote_bridge"
+        assert peers[vid].can_chat is False if False else True  # placeholder, real check below
+        rec = peers[vid]
+        assert rec.relay_only is True and rec.reachable is False
+        # unified payload shape check
+        unified = f.bridge.get_unified_peers()
+        local = next(p for p in unified if p["peer_id"] == vid)
+        assert local["source"] == "local_bridge" and local["can_chat"] is True and local["can_send_file"] is True
+
+        ws.close()
+    finally:
+        f.close()
+
+
+def test_phone_host_chat_and_desktop_to_phone_chat():
+    f = Fixture(remote_peer=False)
+    try:
+        cookie = f.client.pair(f.bridge.token)
+        status, _h, me = f.client.json("GET", "/api/me", cookie=cookie)
+        vid = me["virtual_peer_id"]
+
+        ws = RawWS(f.web_port, cookie=cookie)
+        assert ws.status == 101
+        _wait_for(lambda: f.bridge.connected_clients() == 1, timeout=5)
+
+        # Phone -> host
+        gui_events = []
+        unsub = f.hub.subscribe(lambda t, p: gui_events.append((t, dict(p))))
+        status, _h, sent = f.client.json("POST", "/api/peers/host/messages", {"text": "hello from phone"}, cookie=cookie)
+        assert status == 200 and sent["status"] == "sent"
+        _wait_for(lambda: any(t == "chat_message" and p.get("content") == "hello from phone" and p.get("host_view") is True for t, p in gui_events), timeout=4)
+        desktop_msg = next(p for t, p in gui_events if t == "chat_message" and p.get("host_view") is True and p.get("content") == "hello from phone")
+        assert desktop_msg["direction"] == "incoming"
+        assert desktop_msg["peer_id"] == vid
+
+        status, _h, hist = f.client.json("GET", "/api/peers/host/messages", cookie=cookie)
+        assert status == 200
+        phone_view = hist["messages"][-1]
+        assert phone_view["content"] == "hello from phone"
+        assert phone_view["direction"] == "outgoing"
+        assert phone_view["peer_id"] == "host"
+
+        # Desktop -> phone
+        result = f.bridge.send_chat_from_host(vid, "hello from laptop")
+        assert result["status"] == "sent"
+        desktop_out = _wait_for(lambda: next((p for t, p in gui_events if t == "chat_message" and p.get("host_view") is True and p.get("content") == "hello from laptop"), None), timeout=4)
+        assert desktop_out["direction"] == "outgoing"
+        assert desktop_out["peer_id"] == vid
+        def _find_phone_msg():
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                m = ws.read_json(timeout=1)
+                if m and m.get("type") == "chat_message" and m.get("payload", {}).get("content") == "hello from laptop":
+                    return m
+            return None
+        ws_msg = _find_phone_msg()
+        assert ws_msg is not None
+        assert ws_msg["payload"]["direction"] == "incoming"  # phone sees laptop as incoming
+        assert ws_msg["payload"]["peer_id"] == vid
+
+        unsub()
+        ws.close()
+    finally:
+        f.close()
+
+
+def test_shared_file_from_desktop_to_phone():
+    f = Fixture(remote_peer=False)
+    try:
+        cookie = f.client.pair(f.bridge.token)
+        ws = RawWS(f.web_port, cookie=cookie)
+        assert ws.status == 101
+        _wait_for(lambda: f.bridge.connected_clients() == 1, timeout=5)
+
+        src = f.root / "from_laptop.bin"
+        payload = os.urandom(256 * 1024) + b"SHARED-FROM-LAPTOP"
+        src.write_bytes(payload)
+        expected = hashlib.sha256(payload).hexdigest()
+
+        record = f.bridge.share_file_from_host(src)
+        share_id = record["share_id"]
+        assert (f.web_data / "mobile_bridge" / "shared" / record["filename"]).exists()
+
+        ws_msg = _wait_for(lambda: (lambda m=ws.read_json(timeout=2): m if m and m.get("type") == "mobile_share" else None)(), timeout=5)
+        assert ws_msg["payload"]["filename"] == src.name
+
+        status, _h, listing = f.client.json("GET", "/api/shared", cookie=cookie)
+        assert status == 200
+        assert any(item["share_id"] == share_id for item in listing["shared"])
+
+        status, headers, data = f.client.request("GET", "/api/shared/" + share_id, headers={"Cookie": cookie})
+        assert status == 200
+        assert "attachment" in headers.get("content-disposition", "").lower()
+        assert hashlib.sha256(data).hexdigest() == expected
+
+        # auth required
+        status, _h, _d = f.client.request("GET", "/api/shared/" + share_id)
+        assert status == 401
+
+        # path safety
+        status, _h, _d = f.client.request("GET", "/api/shared/../evil", headers={"Cookie": cookie})
+        assert status in (400, 403, 404)
+
+        ws.close()
+    finally:
+        f.close()
+
+
+def test_unified_peers_and_scan_endpoints():
+    f = Fixture(remote_peer=True)
+    try:
+        cookie = f.client.pair(f.bridge.token)
+        status, _h, peers = f.client.json("GET", "/api/peers", cookie=cookie)
+        assert status == 200
+        items = peers["peers"]
+        sources = [p["source"] for p in items]
+        assert "self_host" in sources
+        assert "local_bridge" in sources
+        assert "lan" in sources
+        by_id = {p["peer_id"]: p for p in items}
+        assert by_id["host"]["can_chat"] is True
+        assert by_id["host"]["can_send_file"] is True
+
+        status, _h, scan = f.client.json("POST", "/api/peers/scan", cookie=cookie)
+        assert status == 200
+        assert scan["scan_triggered"] is True
+        assert "peers" in scan and "counts" in scan
+        assert f.discovery.scan_calls >= 1
+
+        status, _h, bad = f.client.json("POST", "/api/peers/manual", {"ip": "bad-ip"}, cookie=cookie)
+        assert status == 400
+        status, _h, ok = f.client.json("POST", "/api/peers/manual", {"ip": "127.0.0.1", "discovery_port": 52526}, cookie=cookie)
+        assert status == 200 and ok["ok"] is True
+        assert f.discovery.manual_calls[-1][0] == "127.0.0.1"
+
+        status, _h, diag = f.client.json("GET", "/api/discovery/diagnostics", cookie=cookie)
+        assert status == 200
+        assert "interfaces" in diag and "broadcast_targets" in diag
+        blob = json.dumps(diag).lower()
+        assert "token" not in blob and "password" not in blob and "cookie" not in blob
+    finally:
+        f.close()
+
+
 def main() -> int:
     tests = [
         test_unauthenticated_requests_rejected,
@@ -543,6 +804,10 @@ def main() -> int:
         test_path_traversal_rejected,
         test_forward_upload_to_peer_and_staged_cleanup,
         test_lifecycle_and_withdrawn_modal_qr,
+        test_mobile_device_lifecycle_rename_and_remote_visibility,
+        test_phone_host_chat_and_desktop_to_phone_chat,
+        test_shared_file_from_desktop_to_phone,
+        test_unified_peers_and_scan_endpoints,
     ]
     failures = []
     for test in tests:

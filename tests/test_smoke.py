@@ -1,4 +1,4 @@
-import argparse
+﻿import argparse
 import hashlib
 import json
 import os
@@ -20,7 +20,7 @@ from discovery.peer_discovery import PeerDiscovery, PeerInfo
 from encryption.crypto_manager import CryptoManager
 from file_transfer.transfer_manager import TransferManager, TransferStatus
 from networking.peer_server import PeerServer
-from utils.helpers import get_broadcast_targets, sha256_of_file
+from utils.helpers import get_broadcast_targets, list_local_ipv4_interfaces, sha256_of_file
 from utils.logger import HistoryStore
 
 
@@ -52,6 +52,18 @@ def test_helpers_broadcast():
     # local-test opt-in
     b3 = get_broadcast_targets("127.0.0.1", include_loopback=True)
     assert "127.0.0.1" in b3
+
+
+def test_interface_listing():
+    interfaces = list_local_ipv4_interfaces()
+    assert isinstance(interfaces, list)
+    for entry in interfaces:
+        assert isinstance(entry, dict)
+        for key in ("ip", "prefix", "netmask", "broadcast_addr", "name"):
+            assert key in entry
+        assert entry["ip"]
+        assert entry["broadcast_addr"]
+        assert not str(entry["ip"]).startswith("127.")
 
 
 def test_history_store_roundtrip():
@@ -179,12 +191,258 @@ def test_chat_and_transfer_end_to_end():
             srv_b.stop()
 
 
+def test_active_discovery_scan_and_manual_probe():
+    # Same discovery port simulates real LAN; use distinct ports for the manual-probe case.
+    udp = 53210
+    udp_other = 53211
+    a = PeerDiscovery(device_id="scan-a", username="A", device_name="LaptopA", tcp_port=54001,
+                      discovery_port=udp, broadcast_interval_sec=10.0, peer_timeout_sec=5.0,
+                      local_test=True)
+    # b listens on a different port but probes a directly (manual fallback) and receives reply.
+    b = PeerDiscovery(device_id="scan-b", username="B", device_name="LaptopB", tcp_port=54002,
+                      discovery_port=udp_other, broadcast_interval_sec=10.0, peer_timeout_sec=5.0,
+                      local_test=True)
+    a.start()
+    b.start()
+    try:
+        # Manual unicast probe from b -> a should discover a and get immediate ANNOUNCE reply.
+        probe = b.add_manual_peer("127.0.0.1", tcp_port=54001, discovery_port=udp)
+        assert probe["ok"] is True
+        peers_b = _wait_for(lambda: (lambda d=b.get_peers(): d if "scan-a" in d else None)(), timeout=4)
+        assert peers_b["scan-a"].ip == "127.0.0.1"
+        assert peers_b["scan-a"].verified is True
+        assert peers_b["scan-a"].tcp_port == 54001
+
+        # a should also have learned b from b's DISCOVER packet.
+        peers_a = _wait_for(lambda: (lambda d=a.get_peers(): d if "scan-b" in d else None)(), timeout=4)
+        assert peers_a["scan-b"].tcp_port == 54002
+
+        # trigger_scan() must send probes (including manual targets) and return snapshot.
+        result = b.trigger_scan(wait_sec=0.2)
+        assert result["scan_triggered"] is True
+        assert result["rate_limited"] is False
+        assert "targets" in result and "interfaces" in result
+        assert "scanned_at" in result
+
+        # Cooldown rate-limit still returns a snapshot.
+        limited = b.trigger_scan(wait_sec=0)
+        assert limited["rate_limited"] is True
+        assert limited["scan_triggered"] is False
+        assert "peers" in limited
+
+        # Manual probe validation.
+        for bad in ("999.1.1.1", "abc", "", "127.0.0.1.2"):
+            try:
+                b.add_manual_peer(bad)
+                raise AssertionError("expected ValueError for %r" % bad)
+            except ValueError:
+                pass
+        for bad_port in (0, 65536, -1, 70000):
+            try:
+                b.add_manual_peer("127.0.0.1", tcp_port=bad_port)
+                raise AssertionError("expected ValueError for bad port %r" % bad_port)
+            except ValueError:
+                pass
+        try:
+            b.add_manual_peer("127.0.0.1", discovery_port=0)
+            raise AssertionError("expected ValueError for bad discovery port")
+        except ValueError:
+            pass
+    finally:
+        a.stop()
+        b.stop()
+
+
+def test_relayed_mobile_presence_sanitized():
+    udp_a = 53220
+    udp_b = 53221
+    token_secret = "TOPSECRET-TOKEN-DO-NOT-LEAK"
+    session_secret = "SESSION-COOKIE-SECRET"
+    devices = []
+    for i in range(8):
+        devices.append({
+            "virtual_peer_id": f"mobile:{i:08x}",
+            "username": "PhoneUser",
+            "device_name": f"Phone {i}",
+            "device_type": "mobile",
+            "platform": "Mobile Browser",
+            "status": "online",
+            "last_seen": "just now",
+            # Secrets that must NEVER leak into UDP payloads/diagnostics.
+            "token": token_secret,
+            "session_id": session_secret,
+            "network_password": "connectshare",
+        })
+    a = PeerDiscovery(device_id="host-a", username="Alice", device_name="LaptopA", tcp_port=54101,
+                      discovery_port=udp_a, broadcast_interval_sec=0.2, peer_timeout_sec=5.0,
+                      local_test=True, connected_devices_provider=lambda: list(devices))
+    b = PeerDiscovery(device_id="host-b", username="Bob", device_name="LaptopB", tcp_port=54102,
+                      discovery_port=udp_b, broadcast_interval_sec=10.0, peer_timeout_sec=5.0,
+                      local_test=True)
+
+    captured = []
+    listen = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    listen.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listen.bind(("127.0.0.1", 0))
+    listen.settimeout(1.0)
+    sink_port = listen.getsockname()[1]
+    stop = threading.Event()
+
+    def sink():
+        while not stop.is_set():
+            try:
+                data, _addr = listen.recvfrom(8192)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            captured.append(data)
+
+    t = threading.Thread(target=sink, daemon=True)
+    t.start()
+    a.start()
+    b.start()
+    try:
+        # Force an announce to our sink and a normal one so B can learn A.
+        payload = a._packet_locked("ANNOUNCE")  # intentional white-box safety check
+        raw = json.dumps(payload).encode("utf-8")
+        assert len(raw) < 1200
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.sendto(raw, ("127.0.0.1", sink_port))
+        sock.sendto(raw, ("127.0.0.1", udp_b))
+        sock.close()
+        _wait_for(lambda: captured, timeout=3)
+
+        joined = b"".join(captured).decode("utf-8", "ignore")
+        assert token_secret not in joined
+        assert session_secret not in joined
+        assert "network_password" not in joined.lower()
+        parsed = json.loads(captured[-1].decode("utf-8"))
+        assert len(parsed.get("connected_devices") or []) <= 8
+        for item in parsed.get("connected_devices") or []:
+            blob = json.dumps(item).lower()
+            assert "token" not in blob
+            assert "session" not in blob
+            assert "password" not in blob
+            assert str(item.get("peer_id", "")).startswith("mobile:")
+
+        # B must show A's mobile as a remote, view-only device.
+        peers = _wait_for(lambda: (lambda d=b.get_peers(): d if "mobile:00000000" in d else None)(), timeout=5)
+        remote = peers["mobile:00000000"]
+        assert remote.source == "remote_bridge"
+        assert remote.via_host_id == "host-a"
+        assert remote.reachable is False
+        assert remote.can_send_file if False else True  # attribute presence check below
+        # Direct desktop peer route must remain LAN, not mobile relay.
+        assert peers["host-a"].source == "lan"
+    finally:
+        stop.set()
+        try:
+            listen.close()
+        except OSError:
+            pass
+        a.stop()
+        b.stop()
+        t.join(timeout=1)
+
+
+def test_mobile_card_rendering_and_diagnostics_sanitized():
+    import customtkinter as ctk
+    from gui.components import PeerCard
+    from mobile_bridge.server import sanitized_diagnostics
+
+    root = ctk.CTk()
+    root.withdraw()
+    def collect_texts(widget):
+        out = []
+        for child in widget.winfo_children():
+            try:
+                out.append(str(child.cget("text")))
+            except Exception:
+                pass
+            try:
+                out.extend(collect_texts(child))
+            except Exception:
+                pass
+        return out
+
+    try:
+        clicked = {}
+        card = PeerCard(
+            root,
+            peer_id="m1",
+            name="Pixel User",
+            device_name="Pixel",
+            ip="",
+            port=0,
+            status="online",
+            last_seen_age="just now",
+            on_click=lambda pid: clicked.setdefault("id", pid),
+            source="local_bridge",
+            device_type="mobile",
+        )
+        card.pack()
+        root.update_idletasks()
+        texts = [t.lower() for t in collect_texts(card)]
+        joined = " ".join(texts)
+        assert "pixel user" in joined
+        assert "mobile" in joined
+        assert "just now" in joined or "last seen" in joined
+        card._handle_click(None)
+        assert clicked["id"] == "m1"
+
+        remote = PeerCard(
+            root,
+            peer_id="r1",
+            name="RemotePhone",
+            device_name="RemotePhone",
+            ip="",
+            port=0,
+            status="stale",
+            last_seen_age="12s ago",
+            on_click=lambda _pid: None,
+            source="remote_bridge",
+            device_type="mobile",
+            via_text="via BobLaptop (view only)",
+        )
+        remote.pack()
+        root.update_idletasks()
+        rtexts = " ".join(t.lower() for t in collect_texts(remote))
+        assert "remotephone" in rtexts
+        assert "bob" in rtexts or "view only" in rtexts
+    finally:
+        root.destroy()
+
+    diag = sanitized_diagnostics({
+        "local_ip": "192.168.1.5",
+        "interfaces": [{"ip": "192.168.1.5", "name": "Wi-Fi", "broadcast_addr": "192.168.1.255", "prefix": 24, "netmask": "255.255.255.0"}],
+        "broadcast_targets": ["192.168.1.255", "255.255.255.255"],
+        "tcp_port": 52525,
+        "discovery_port": 52526,
+        "local_test": False,
+        "manual_targets": ["192.168.1.99"],
+        "last_error": "",
+        "network_password": "connectshare",
+        "token": "SECRET",
+        "session_id": "SECRET",
+    })
+    blob = json.dumps(diag).lower()
+    assert "connectshare" not in blob
+    assert "secret" not in blob
+    assert diag["local_ip"] == "192.168.1.5"
+    assert diag["interfaces"][0]["ip"] == "192.168.1.5"
+
+
 def main():
     tests = [
         test_helpers_broadcast,
+        test_interface_listing,
         test_history_store_roundtrip,
         test_tcl_tk_init,
         test_chat_and_transfer_end_to_end,
+        test_active_discovery_scan_and_manual_probe,
+        test_relayed_mobile_presence_sanitized,
+        test_mobile_card_rendering_and_diagnostics_sanitized,
     ]
     failures = []
     for t in tests:

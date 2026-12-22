@@ -34,9 +34,9 @@ def get_local_ip() -> str:
         sock.close()
 
 
-def _windows_interface_ipv4s() -> list[tuple[str, int]]:
-    """Return (ip, prefix_len) for active-ish IPv4 unicast addresses on Windows."""
-    results: list[tuple[str, int]] = []
+def _windows_interface_entries() -> list[dict]:
+    """Return Windows IPv4 unicast entries with adapter/prefix metadata."""
+    results: list[dict] = []
     if sys.platform != "win32":
         return results
     try:
@@ -75,22 +75,43 @@ def _windows_interface_ipv4s() -> list[tuple[str, int]]:
             ("Next", ctypes.POINTER(IP_ADAPTER_ADDRESSES)),
             ("AdapterName", ctypes.c_char_p),
             ("FirstUnicastAddress", ctypes.POINTER(IP_ADAPTER_UNICAST_ADDRESS)),
+            ("FriendlyName", wintypes.LPWSTR),
         ]
 
         GetAdaptersAddresses = ctypes.windll.iphlpapi.GetAdaptersAddresses
+        GetAdaptersAddresses.argtypes = [
+            wintypes.ULONG, wintypes.ULONG, ctypes.c_void_p,
+            ctypes.POINTER(IP_ADAPTER_ADDRESSES), ctypes.POINTER(wintypes.ULONG),
+        ]
         GetAdaptersAddresses.restype = wintypes.ULONG
         AF_INET = 2
         flags = 0x2 | 0x4 | 0x8  # skip anycast/multicast/dns
         size = wintypes.ULONG(15000)
         buf = ctypes.create_string_buffer(size.value)
-        ret = GetAdaptersAddresses(AF_INET, flags, None,
-                                   ctypes.cast(buf, ctypes.POINTER(IP_ADAPTER_ADDRESSES)),
-                                   ctypes.byref(size))
+        ret = GetAdaptersAddresses(
+            AF_INET, flags, None,
+            ctypes.cast(buf, ctypes.POINTER(IP_ADAPTER_ADDRESSES)),
+            ctypes.byref(size),
+        )
+        if ret == 111:  # ERROR_BUFFER_OVERFLOW - retry with the returned size.
+            buf = ctypes.create_string_buffer(size.value)
+            ret = GetAdaptersAddresses(
+                AF_INET, flags, None,
+                ctypes.cast(buf, ctypes.POINTER(IP_ADAPTER_ADDRESSES)),
+                ctypes.byref(size),
+            )
         if ret != 0:
             return results
+
         addr = ctypes.cast(buf, ctypes.POINTER(IP_ADAPTER_ADDRESSES))
         while addr:
             a = addr.contents
+            raw_name = a.AdapterName or b""
+            try:
+                adapter_name = raw_name.decode("utf-8", "replace")
+            except Exception:
+                adapter_name = str(raw_name)
+            friendly = str(a.FriendlyName or "") if a.FriendlyName else ""
             ua = a.FirstUnicastAddress
             while ua:
                 u = ua.contents
@@ -101,8 +122,11 @@ def _windows_interface_ipv4s() -> list[tuple[str, int]]:
                         raw = bytes(bytearray(sa.sa_data))
                         ip = socket.inet_ntoa(raw[2:6])
                         prefix = int(u.OnLinkPrefixLength)
-                        if 0 <= prefix <= 32:
-                            results.append((ip, prefix))
+                        results.append({
+                            "ip": ip,
+                            "prefix": prefix if 0 <= prefix <= 32 else 24,
+                            "name": friendly or adapter_name,
+                        })
                 ua = u.Next
             if not a.Next:
                 break
@@ -110,6 +134,88 @@ def _windows_interface_ipv4s() -> list[tuple[str, int]]:
     except Exception:
         return results
     return results
+
+
+def _windows_interface_ipv4s() -> list[tuple[str, int]]:
+    """Backward-compatible ``(ip, prefix)`` view of Windows IPv4 interfaces."""
+    return [(entry["ip"], entry["prefix"]) for entry in _windows_interface_entries()]
+
+
+def _fallback_interface_entries() -> list[dict]:
+    """Portable interface discovery without third-party dependencies."""
+    results: list[dict] = []
+    seen: set[str] = set()
+    # The UDP connect trick selects the interface the OS would use for LAN egress.
+    selected = get_local_ip()
+    try:
+        host = socket.gethostname()
+        infos = socket.getaddrinfo(host, None, socket.AF_INET, socket.SOCK_DGRAM)
+    except OSError:
+        infos = []
+    for info in infos:
+        ip = str(info[4][0]) if info and info[4] else ""
+        try:
+            ipaddress.IPv4Address(ip)
+        except ValueError:
+            continue
+        if ip in seen or ip == "127.0.0.1":
+            continue
+        seen.add(ip)
+        results.append({"ip": ip, "prefix": 24, "name": "Network adapter"})
+    if selected and selected != "127.0.0.1" and selected not in seen:
+        results.append({"ip": selected, "prefix": 24, "name": "Primary adapter"})
+    return results
+
+
+def list_local_ipv4_interfaces() -> list[dict]:
+    """Return active, non-loopback IPv4 interfaces for LAN discovery.
+
+    Each entry is ``{ip, prefix, netmask, broadcast_addr, name}``.  On Windows
+    ``name`` is the friendly adapter name when GetAdaptersAddresses exposes it;
+    other platforms use a neutral label.  The result is sanitized and safe to
+    include in diagnostics (no credentials or tokens).
+    """
+    entries = _windows_interface_entries() if sys.platform == "win32" else []
+    if not entries:
+        entries = _fallback_interface_entries()
+
+    result: list[dict] = []
+    seen: set[str] = set()
+    for entry in entries:
+        ip = str(entry.get("ip") or "")
+        prefix = int(entry.get("prefix", 24))
+        try:
+            iface = ipaddress.IPv4Interface(f"{ip}/{prefix}")
+        except ValueError:
+            continue
+        ip_obj = iface.ip
+        if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified:
+            continue
+        if str(ip_obj) in seen:
+            continue
+        seen.add(str(ip_obj))
+        result.append({
+            "ip": str(ip_obj),
+            "prefix": prefix,
+            "netmask": str(iface.netmask),
+            "broadcast_addr": str(iface.network.broadcast_address),
+            "name": str(entry.get("name") or "Network adapter")[:80],
+        })
+    if not result:
+        selected = get_local_ip()
+        try:
+            ip_obj = ipaddress.IPv4Address(selected)
+        except ValueError:
+            return result
+        if not (ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_unspecified):
+            result.append({
+                "ip": str(ip_obj),
+                "prefix": 24,
+                "netmask": "255.255.255.0",
+                "broadcast_addr": str(ipaddress.IPv4Network(f"{ip_obj}/24", strict=False).broadcast_address),
+                "name": "Primary adapter",
+            })
+    return result
 
 
 def get_broadcast_targets(local_ip: str | None = None, *, include_loopback: bool = False) -> list[str]:
@@ -129,20 +235,8 @@ def get_broadcast_targets(local_ip: str | None = None, *, include_loopback: bool
         targets.append(addr)
 
     local_ip = local_ip or get_local_ip()
-    for ip, prefix in _windows_interface_ipv4s():
-        try:
-            iface = ipaddress.IPv4Interface(f"{ip}/{prefix}")
-            ip_obj = iface.ip
-        except ValueError:
-            continue
-        if ip_obj.is_loopback:
-            if include_loopback:
-                add("127.0.0.1")
-            continue
-        if ip_obj.is_link_local:
-            # Link-local broadcast exists but is rarely useful for LAN discovery; skip by default.
-            continue
-        add(str(iface.network.broadcast_address))
+    for entry in list_local_ipv4_interfaces():
+        add(entry["broadcast_addr"])
 
     # Fallback: derive from the selected local IP.
     if not targets:
@@ -179,13 +273,10 @@ def get_broadcast_address(local_ip: str) -> str:
     if ip_obj.is_loopback or ip_obj.is_link_local:
         return "255.255.255.255"
 
-    # Prefer actual interface prefix when available (Windows).
-    for ip, prefix in _windows_interface_ipv4s():
-        if ip == local_ip:
-            try:
-                return str(ipaddress.IPv4Interface(f"{ip}/{prefix}").network.broadcast_address)
-            except ValueError:
-                break
+    # Prefer actual interface prefix when available.
+    for entry in list_local_ipv4_interfaces():
+        if entry["ip"] == local_ip:
+            return entry["broadcast_addr"]
 
     parts = local_ip.split(".")
     if len(parts) == 4:

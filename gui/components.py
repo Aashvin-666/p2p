@@ -119,7 +119,9 @@ class RadarWidget(tk.Canvas):
 
 class PeerCard(ctk.CTkFrame):
     def __init__(self, master, peer_id: str, name: str, device_name: str, ip: str, port: int, status: str,
-                 selected: bool = False, unread: bool = False, on_click: Optional[Callable[[str], None]] = None):
+                 selected: bool = False, unread: bool = False, on_click: Optional[Callable[[str], None]] = None,
+                 device_type: str = "desktop", source: str = "lan", via_text: str = "",
+                 last_seen_age: str = ""):
         super().__init__(master, corner_radius=12, border_width=1,
                          fg_color=COLORS["card"], border_color=COLORS["accent"] if selected else COLORS["border"])
         self.peer_id = peer_id
@@ -137,20 +139,44 @@ class PeerCard(ctk.CTkFrame):
         top = ctk.CTkFrame(self, fg_color="transparent")
         top.grid(row=0, column=1, sticky="ew", padx=(0, 10), pady=(10, 0))
         top.grid_columnconfigure(0, weight=1)
-        name_lbl = ctk.CTkLabel(top, text=name, font=ui_font(13, "bold"), text_color=COLORS["text"], anchor="w")
+        name_lbl = ctk.CTkLabel(top, text=name, font=ui_font(13, "bold"), text_color=COLORS["text"],
+                                anchor="w", wraplength=180, justify="left")
         name_lbl.grid(row=0, column=0, sticky="w")
-        dot_color = COLORS["online"] if status == "online" else COLORS["error"]
+        if device_type == "mobile":
+            badge_text, badge_fg, badge_color = "MOBILE", COLORS["accent_2_tint"], "#C9BEFF"
+        elif source == "self_host":
+            badge_text, badge_fg, badge_color = "HOST", COLORS["accent_tint"], COLORS["accent"]
+        else:
+            badge_text, badge_fg, badge_color = "DESKTOP", "#10253A", "#9FF6FF"
+        type_lbl = ctk.CTkLabel(top, text=badge_text, font=mono_font(8, "bold"),
+                                fg_color=badge_fg, text_color=badge_color, corner_radius=999)
+        type_lbl.grid(row=0, column=1, padx=(6, 0))
+        dot_color = COLORS["online"] if status == "online" else (
+            COLORS["pending"] if status == "stale" else COLORS["error"]
+        )
         dot = StatusDot(top, color=dot_color, size=9)
-        dot.grid(row=0, column=1, padx=(6, 0), sticky="e")
+        dot.grid(row=0, column=2, padx=(6, 0), sticky="e")
         if unread and not selected:
             unread_dot = StatusDot(top, color=COLORS["accent"], size=8)
-            unread_dot.grid(row=0, column=2, padx=(6, 0), sticky="e")
+            unread_dot.grid(row=0, column=3, padx=(6, 0), sticky="e")
 
-        sub = ctk.CTkLabel(self, text=f"{device_name}  •  {ip}:{port}", font=mono_font(10),
-                           text_color=COLORS["text_secondary"], anchor="w")
+        if source == "self_host":
+            detail = device_name or "This laptop"
+        elif source == "local_bridge":
+            detail = via_text or "via this laptop"
+        elif via_text:
+            detail = via_text
+        else:
+            detail = f"{ip}:{port}" if ip else "relay only"
+        detail_line = f"{detail}   •   {status.upper()}"
+        if last_seen_age:
+            detail_line += f"   •   {last_seen_age}"
+        sub = ctk.CTkLabel(self, text=detail_line, font=mono_font(9),
+                           text_color=COLORS["text_secondary"], anchor="w",
+                           wraplength=205, justify="left")
         sub.grid(row=1, column=1, sticky="ew", padx=(0, 10), pady=(2, 10))
 
-        for w in (self, top, name_lbl, sub, avatar):
+        for w in (self, top, name_lbl, type_lbl, sub, avatar):
             w.bind("<Button-1>", self._handle_click)
             try:
                 for child in w.winfo_children():

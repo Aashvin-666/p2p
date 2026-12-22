@@ -6,6 +6,7 @@ import os
 import queue
 import subprocess
 import sys
+import threading
 import time
 import tkinter as tk
 from pathlib import Path
@@ -21,6 +22,7 @@ from file_transfer.transfer_manager import TransferManager, TransferStatus
 from gui.components import BridgePill, MessageBubble, PeerCard, Pill, RadarWidget, StatusDot, TransferCard, build_qr_image
 from gui.theme import COLORS, ui_font, mono_font
 from mobile_bridge.events import EventHub
+from mobile_bridge.server import sanitized_diagnostics
 from networking.peer_server import PeerServer
 from utils.helpers import get_local_ip
 from utils.logger import HistoryStore
@@ -91,6 +93,11 @@ class ConnectShareApp(*_DND_BASE):
         self._qr_image: object | None = None
         self._selected_peer_id: str | None = None
         self._peers: dict[str, PeerInfo] = {}
+        self._device_views: dict[str, dict] = {}
+        self._unread_peer_ids: set[str] = set()
+        self._scan_in_progress = False
+        self._ip_modal: object | None = None
+        self._last_diagnostics: dict = {}
         self._transfer_tasks: dict[str, dict] = {}
         self._transfer_last_ui: dict[str, float] = {}
         self._peer_filter = ""
@@ -160,6 +167,7 @@ class ConnectShareApp(*_DND_BASE):
             raise
 
         self._discovery.start()
+        self._last_diagnostics = sanitized_diagnostics(self._discovery.get_diagnostics())
         if self._radar:
             self._radar.start()
         self._refresh_peer_list()
@@ -307,10 +315,15 @@ class ConnectShareApp(*_DND_BASE):
         ctk.CTkLabel(header, text="NODES", font=_mono(12, "bold"), text_color=COLORS["text"]).grid(row=0, column=0, sticky="w")
         self._peer_count_pill = Pill(header, "0 ONLINE", fg="#10253A", text_color=COLORS["accent"], font=_mono(9, "bold"))
         self._peer_count_pill.grid(row=0, column=2, sticky="e")
+        self._add_ip_btn = ctk.CTkButton(header, text="+ IP", width=46, height=24, font=_ui(10),
+                                         fg_color=COLORS["accent_2_tint"], hover_color="#2A2350",
+                                         border_width=1, border_color=COLORS["accent_2"],
+                                         text_color=COLORS["mobile_badge"], command=self._open_ip_modal)
+        self._add_ip_btn.grid(row=0, column=3, sticky="e", padx=(8, 0))
         self._scan_btn = ctk.CTkButton(header, text="Scan", width=52, height=24, font=_ui(10),
                                        fg_color=COLORS["card"], hover_color=COLORS["card_hover"], border_width=1,
-                                       border_color=COLORS["border"], command=self._refresh_peer_list)
-        self._scan_btn.grid(row=0, column=3, sticky="e", padx=(8, 0))
+                                       border_color=COLORS["border"], command=self._trigger_scan)
+        self._scan_btn.grid(row=0, column=4, sticky="e", padx=(6, 0))
 
         self._peer_search = ctk.CTkEntry(panel, placeholder_text="Filter nodes...", height=34, font=_ui(12),
                                          fg_color=COLORS["input_bg"], border_color=COLORS["border"], text_color=COLORS["text"])
@@ -505,6 +518,8 @@ class ConnectShareApp(*_DND_BASE):
 
     def _handle_event(self, event_type: str, payload: dict) -> None:
         if event_type == "bridge_state":
+            self._sync_device_views()
+            self._refresh_peer_list()
             self._refresh_mobile_ui()
             return
         if event_type == "status":
@@ -518,17 +533,37 @@ class ConnectShareApp(*_DND_BASE):
             reason = payload.get("reason") or payload.get("message") or "Security notice"
             self._set_status(str(reason), tone="warn", auto_clear_ms=5000, _publish=False)
             return
-        if event_type == "peer_update":
-            self._peers = payload.get("peers", {})
+        if event_type in ("peer_update", "peers_update"):
+            if event_type == "peer_update":
+                self._peers = payload.get("peers", {})
+            else:
+                views = payload.get("peers")
+                if isinstance(views, list):
+                    self._sync_device_views(views)
+            self._sync_device_views()
             self._refresh_peer_list()
-            count = len([p for p in self._peers.values() if p.peer_id != self._device_id])
-            self._set_status(f"Discovered {count} peer(s) on local network", tone="ok")
+            count = len([
+                p for p in self._device_views.values()
+                if p.get("source") != "self_host"
+            ])
+            self._set_status(f"{count} device(s) visible across all sources", tone="ok", auto_clear_ms=4000)
             return
         if event_type == "chat_message":
+            # Bridge phone-view events are desktop-excluded by the bridge hub.
+            if payload.get("host_view") is False:
+                return
             self._display_chat_message(payload)
             return
         if event_type == "chat_status":
+            if payload.get("host_view") is False:
+                return
             self._apply_chat_status(payload)
+            return
+        if event_type == "mobile_share":
+            if payload.get("host_view") is True:
+                name = payload.get("filename", "file")
+                target = payload.get("peer_id", "phone")
+                self._set_status(f"Shared {name} with {target}", tone="ok", auto_clear_ms=4000)
             return
         if event_type == "typing":
             peer_id = payload.get("peer_id")
@@ -569,6 +604,85 @@ class ConnectShareApp(*_DND_BASE):
             self._peer_filter = ""
         self._refresh_peer_list()
 
+    @staticmethod
+    def _age_label(last_seen: float) -> str:
+        seconds = max(0, int(time.time() - float(last_seen or 0))) if last_seen else 0
+        if seconds < 2:
+            return "just now"
+        if seconds < 60:
+            return f"{seconds}s ago"
+        if seconds < 3600:
+            return f"{seconds // 60}m ago"
+        return f"{seconds // 3600}h ago"
+
+    def _sync_device_views(self, bridge_peers: list[dict] | None = None) -> None:
+        """Merge bridge presence and raw LAN discovery into one device table."""
+        own_id = str(self._device_id)
+        if bridge_peers is None:
+            bridge = self._bridge
+            bridge_peers = bridge.get_unified_peers() if bridge is not None and hasattr(bridge, "get_unified_peers") else []
+        views: dict[str, dict] = {}
+        for item in bridge_peers or []:
+            if not isinstance(item, dict):
+                continue
+            peer_id = str(item.get("peer_id") or "")
+            if not peer_id:
+                continue
+            # Skip the phone-web-only host alias; desktop uses the real self_host entry.
+            if peer_id == "host" and item.get("source") == "self_host":
+                continue
+            views[peer_id] = dict(item)
+
+        for peer_id, peer in self._peers.items():
+            if peer_id == own_id or peer_id in views:
+                continue
+            if str(getattr(peer, "source", "lan")) not in ("lan", "remote_bridge"):
+                continue
+            last = float(getattr(peer, "last_seen", 0.0) or 0.0)
+            remote = getattr(peer, "source", "lan") == "remote_bridge"
+            via = str(getattr(peer, "via_host_name", "") or "")
+            views[peer_id] = {
+                "peer_id": peer_id,
+                "username": str(getattr(peer, "username", "Unknown")),
+                "device_name": str(getattr(peer, "device_name", "Unknown")),
+                "device_type": "mobile" if remote else str(getattr(peer, "device_type", "desktop") or "desktop"),
+                "platform": str(getattr(peer, "platform", "") or ""),
+                "source": getattr(peer, "source", "lan"),
+                "via_host_name": f"via {via}" if via else ("view only" if remote else ""),
+                "ip": str(getattr(peer, "ip", "") or ""),
+                "tcp_port": int(getattr(peer, "tcp_port", 0) or 0),
+                "status": str(getattr(peer, "status", "offline") or "offline"),
+                "last_seen": last,
+                "last_seen_age": self._age_label(last),
+                "can_chat": not remote,
+                "can_send_file": not remote,
+                "verified": getattr(peer, "verified", True),
+            }
+
+        if own_id not in views:
+            views[own_id] = {
+                "peer_id": own_id,
+                "username": str(self.cfg.username),
+                "device_name": str(self.cfg.device_name),
+                "device_type": "host",
+                "platform": "",
+                "source": "self_host",
+                "via_host_name": "",
+                "ip": str(self._discovery.local_ip),
+                "tcp_port": int(self.cfg.tcp_port),
+                "status": "online",
+                "last_seen": time.time(),
+                "last_seen_age": "just now",
+                "can_chat": False,
+                "can_send_file": False,
+            }
+        self._device_views = views
+
+    def _view_for(self, peer_id: str | None) -> dict | None:
+        if not peer_id:
+            return None
+        return self._device_views.get(peer_id)
+
     def _refresh_peer_list(self):
         if not self._is_alive():
             return
@@ -577,17 +691,28 @@ class ConnectShareApp(*_DND_BASE):
                 child.destroy()
             except Exception:
                 pass
-        peers = []
-        for peer_id, peer in self._peers.items():
-            if peer_id == self._device_id:
-                continue
-            hay = f"{peer.username} {peer.device_name} {peer.ip} {peer.tcp_port} {peer.status}".lower()
+
+        source_order = {"self_host": 0, "local_bridge": 1, "lan": 2, "remote_bridge": 3}
+        status_order = {"online": 0, "stale": 1, "offline": 2}
+        views = []
+        for peer_id, view in self._device_views.items():
+            hay = " ".join(str(view.get(key, "")) for key in (
+                "username", "device_name", "ip", "tcp_port", "status", "source",
+                "device_type", "via_host_name",
+            )).lower()
             if self._peer_filter and self._peer_filter not in hay:
                 continue
-            peers.append((peer_id, peer))
-        peers.sort(key=lambda item: (0 if item[1].status == "online" else 1, item[1].username.lower()))
+            views.append((peer_id, view))
+        views.sort(key=lambda item: (
+            source_order.get(str(item[1].get("source", "lan")), 9),
+            status_order.get(str(item[1].get("status", "offline")), 3),
+            str(item[1].get("device_name", "")).lower(),
+        ))
 
-        online_count = len([p for p in peers if p[1].status == "online"])
+        online_count = len([
+            view for view in self._device_views.values()
+            if view.get("source") != "self_host" and view.get("status") == "online"
+        ])
         if hasattr(self, "_peer_count_pill"):
             self._peer_count_pill.set_text(f"{online_count} ONLINE")
         if self._radar:
@@ -596,57 +721,272 @@ class ConnectShareApp(*_DND_BASE):
             except Exception:
                 pass
 
-        if not peers:
+        if not views:
             empty = ctk.CTkFrame(self._peer_scroll, fg_color=COLORS["card"], corner_radius=12, border_width=1, border_color=COLORS["border"])
             empty.grid(row=0, column=0, sticky="ew", padx=4, pady=6)
-            title = "NO MATCHING NODES" if self._peer_filter else "SCANNING LOCAL SUBNET…"
-            body = "No peers match the current filter." if self._peer_filter else "No peers discovered yet.\nPeers on the same network will appear here automatically."
+            title = "NO MATCHING NODES" if self._peer_filter else "SCANNING ALL SOURCES…"
+            body = "No devices match the current filter." if self._peer_filter else (
+                "This laptop is always visible. Paired phones, LAN peers and relayed peers appear automatically."
+            )
             ctk.CTkLabel(empty, text=title, font=_mono(10, "bold"), text_color=COLORS["accent"]).pack(anchor="w", padx=14, pady=(14, 4))
             ctk.CTkLabel(empty, text=body, font=_ui(11), text_color=COLORS["text_secondary"], justify="left").pack(anchor="w", padx=14, pady=(0, 14))
         else:
-            for row, (peer_id, peer) in enumerate(peers):
-                card = PeerCard(self._peer_scroll, peer_id=peer_id, name=peer.username, device_name=peer.device_name,
-                                ip=peer.ip, port=peer.tcp_port, status=peer.status,
-                                selected=(peer_id == self._selected_peer_id), on_click=self._select_peer)
+            for row, (peer_id, view) in enumerate(views):
+                card = PeerCard(
+                    self._peer_scroll,
+                    peer_id=peer_id,
+                    name=str(view.get("username") or "Unknown"),
+                    device_name=str(view.get("device_name") or ""),
+                    ip=str(view.get("ip") or ""),
+                    port=int(view.get("tcp_port") or 0),
+                    status=str(view.get("status") or "offline"),
+                    selected=(peer_id == self._selected_peer_id),
+                    unread=(peer_id in self._unread_peer_ids),
+                    on_click=self._select_peer,
+                    device_type=str(view.get("device_type") or "desktop"),
+                    source=str(view.get("source") or "lan"),
+                    via_text=str(view.get("via_host_name") or ""),
+                    last_seen_age=str(view.get("last_seen_age") or ""),
+                )
                 card.grid(row=row, column=0, sticky="ew", padx=4, pady=5)
 
-        if self._selected_peer_id and self._selected_peer_id not in self._peers:
+        if self._selected_peer_id and self._selected_peer_id not in self._device_views:
             self._selected_peer_id = None
             self._clear_chat_view()
             self._update_chat_header()
 
     def _select_peer(self, peer_id: str):
-        peer = self._peers.get(peer_id)
-        if peer is None:
+        view = self._view_for(peer_id)
+        if view is None:
+            peer = self._peers.get(peer_id)
+            if peer is None:
+                return
+            self._sync_device_views()
+            view = self._view_for(peer_id)
+        if view is None:
+            return
+        if view.get("source") == "self_host":
+            self._set_status("This laptop is the local host. Select a phone or LAN peer to chat.", tone="info")
             return
         self._selected_peer_id = peer_id
+        self._unread_peer_ids.discard(peer_id)
         self._refresh_peer_list()
         self._load_chat_history(peer_id)
-        self._update_chat_header(peer)
-        self._set_status(f"Selected peer: {peer.username} ({peer.status})", tone="ok")
+        self._update_chat_header(view)
+        source = str(view.get("source") or "lan")
+        label = "phone" if view.get("device_type") == "mobile" else "peer"
+        if not view.get("can_chat"):
+            self._set_status(f"{label.capitalize()} is view-only (via {view.get('via_host_name') or 'host'}).", tone="warn")
+        else:
+            self._set_status(f"Selected {label}: {view.get('username')} ({source})", tone="ok")
 
-    def _update_chat_header(self, peer: PeerInfo | None = None):
+    def _update_chat_header(self, peer: PeerInfo | dict | None = None):
         if peer is None and self._selected_peer_id:
-            peer = self._peers.get(self._selected_peer_id)
+            peer = self._view_for(self._selected_peer_id) or self._peers.get(self._selected_peer_id)
         if peer is None:
             self._chat_peer_label.configure(text="No node selected")
             self._chat_status_dot.set_color(COLORS["muted"])
             self._chat_cipher_badge.configure(text="AES/Fernet", text_color=COLORS["muted"])
+            self._set_composer_enabled(True, "Type an encrypted message...")
             return
-        status = peer.status
-        self._chat_peer_label.configure(text=f"{peer.username}  |  {peer.ip}:{peer.tcp_port}  |  {status.upper()}")
-        self._chat_status_dot.set_color(COLORS["online"] if status == "online" else COLORS["error"])
-        self._chat_cipher_badge.configure(text="E2E SESSION KEYED", text_color=COLORS["accent_2"])
+        if isinstance(peer, dict):
+            name = str(peer.get("username") or "Unknown")
+            source = str(peer.get("source") or "lan")
+            status = str(peer.get("status") or "offline")
+            if source == "self_host":
+                detail = "local host"
+            elif peer.get("ip"):
+                detail = f"{peer.get('ip')}:{peer.get('tcp_port', 0)}"
+            else:
+                detail = str(peer.get("via_host_name") or source)
+            can_chat = bool(peer.get("can_chat", True))
+            suffix = " | VIEW ONLY" if not can_chat else ""
+            self._chat_peer_label.configure(text=f"{name}  |  {detail}  |  {status.upper()}{suffix}")
+            if source == "local_bridge":
+                self._chat_cipher_badge.configure(text="MOBILE BRIDGE", text_color=COLORS["mobile_badge"])
+            elif source == "remote_bridge":
+                self._chat_cipher_badge.configure(text="REMOTE MOBILE", text_color=COLORS["view_only"])
+            else:
+                self._chat_cipher_badge.configure(text="E2E SESSION KEYED", text_color=COLORS["accent_2"])
+            if not can_chat:
+                via = str(peer.get("via_host_name") or "another host")
+                self._set_composer_enabled(False, f"Connected {via} (view only)")
+            else:
+                placeholder = "Message phone..." if source == "local_bridge" else "Type an encrypted message..."
+                self._set_composer_enabled(True, placeholder)
+        else:
+            status = str(peer.status)
+            self._chat_peer_label.configure(text=f"{peer.username}  |  {peer.ip}:{peer.tcp_port}  |  {status.upper()}")
+            self._chat_cipher_badge.configure(text="E2E SESSION KEYED", text_color=COLORS["accent_2"])
+            self._set_composer_enabled(True, "Type an encrypted message...")
+        dot = COLORS["online"] if status == "online" else (COLORS["pending"] if status == "stale" else COLORS["error"])
+        self._chat_status_dot.set_color(dot)
+
+    def _set_composer_enabled(self, enabled: bool, placeholder: str) -> None:
+        state = "normal" if enabled else "disabled"
+        try:
+            self._message_entry.configure(state=state, placeholder_text=placeholder)
+            self._send_btn.configure(state=state)
+            self._attach_btn.configure(state=state)
+        except Exception:
+            pass
 
     def _get_peer_info(self, peer_id: str) -> PeerInfo | None:
+        if str(peer_id).startswith("mobile:"):
+            return None
         peer = self._peers.get(peer_id)
         if peer and peer.peer_id == self._device_id:
             return None
         return peer
 
+    def _trigger_scan(self) -> None:
+        if not self._is_alive() or self._scan_in_progress:
+            return
+        self._scan_in_progress = True
+        try:
+            self._scan_btn.configure(state="disabled", text="...")
+        except Exception:
+            pass
+        self._set_status("Scanning local network...", tone="info")
+
+        def run() -> None:
+            try:
+                result = self._discovery.trigger_scan(wait_sec=0.8)
+                result = dict(result or {})
+                result["diagnostics"] = sanitized_diagnostics(self._discovery.get_diagnostics())
+            except Exception as exc:
+                result = {"scan_triggered": False, "rate_limited": False,
+                          "last_error": str(exc), "targets": [], "interfaces": [],
+                          "diagnostics": {}}
+            self._safe_after(0, lambda r=result: self._apply_scan_result(r))
+
+        threading.Thread(target=run, name="DiscoveryScanUI", daemon=True).start()
+
+    def _apply_scan_result(self, result: dict) -> None:
+        self._scan_in_progress = False
+        if not self._is_alive():
+            return
+        try:
+            self._scan_btn.configure(state="normal", text="Scan")
+        except Exception:
+            pass
+        diag = result.get("diagnostics") or {}
+        if diag:
+            self._last_diagnostics = dict(diag)
+        # Merge live LAN peers after the wait window.
+        try:
+            self._peers = self._discovery.get_peers()
+        except Exception:
+            pass
+        self._sync_device_views()
+        self._refresh_peer_list()
+
+        targets = result.get("targets") or result.get("broadcast_targets") or []
+        desktops = len([v for v in self._device_views.values()
+                        if v.get("device_type") == "desktop" and v.get("source") != "self_host" and v.get("status") == "online"])
+        mobiles = len([v for v in self._device_views.values()
+                       if v.get("device_type") == "mobile" and v.get("status") == "online"])
+        if result.get("rate_limited"):
+            msg = f"Scan rate-limited — {desktops} desktop, {mobiles} mobile online"
+            tone = "warn"
+        else:
+            msg = f"Scanned {len(targets)} target(s) — {desktops} desktop, {mobiles} mobile online"
+            tone = "ok"
+        err = result.get("last_error") or result.get("last_broadcast_error")
+        if err:
+            msg += f" (warning: {err})"
+            tone = "warn"
+        self._set_status(msg, tone=tone, auto_clear_ms=5000)
+
+    def _open_ip_modal(self) -> None:
+        if not self._is_alive():
+            return
+        win = self._ip_modal
+        if win is not None:
+            try:
+                if win.winfo_exists():
+                    win.lift()
+                    win.focus_force()
+                    return
+            except Exception:
+                self._ip_modal = None
+        win = ctk.CTkToplevel(self)
+        self._ip_modal = win
+        win.title("Add Peer by IP")
+        win.geometry("420x290")
+        win.minsize(380, 260)
+        win.configure(fg_color=COLORS["panel"])
+        win.transient(self)
+        win.grab_set()
+        win.grid_columnconfigure(1, weight=1)
+
+        ctk.CTkLabel(win, text="Manual Peer Probe", font=_ui(18, "bold"), text_color=COLORS["text"]).grid(
+            row=0, column=0, columnspan=2, sticky="w", padx=18, pady=(18, 4))
+        ctk.CTkLabel(win, text="Send a direct DISCOVER probe to a known IPv4 address.",
+                     font=_ui(11), text_color=COLORS["text_secondary"]).grid(
+            row=1, column=0, columnspan=2, sticky="w", padx=18, pady=(0, 10))
+
+        def row(r, label, value=""):
+            ctk.CTkLabel(win, text=label, font=_ui(12), text_color=COLORS["text"]).grid(
+                row=r, column=0, sticky="w", padx=18, pady=8)
+            entry = ctk.CTkEntry(win, height=34, fg_color=COLORS["input_bg"],
+                                 border_color=COLORS["border"], text_color=COLORS["text"])
+            entry.grid(row=r, column=1, sticky="ew", padx=(0, 18), pady=8)
+            if value:
+                entry.insert(0, str(value))
+            return entry
+
+        ip_e = row(2, "IPv4 address")
+        tcp_e = row(3, "TCP port (optional)", self.cfg.tcp_port)
+        udp_e = row(4, "Discovery port (optional)", self.cfg.discovery_port)
+        status_lbl = ctk.CTkLabel(win, text="", font=_ui(10), text_color=COLORS["text_secondary"])
+        status_lbl.grid(row=5, column=0, columnspan=2, sticky="w", padx=18, pady=(4, 0))
+
+        def close():
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except Exception:
+                pass
+            self._ip_modal = None
+
+        def submit():
+            ip = ip_e.get().strip()
+            tcp_raw = tcp_e.get().strip()
+            udp_raw = udp_e.get().strip()
+            tcp = int(tcp_raw) if tcp_raw else None
+            udp = int(udp_raw) if udp_raw else None
+            try:
+                result = self._discovery.add_manual_peer(ip, tcp, udp)
+                self._last_diagnostics = sanitized_diagnostics(self._discovery.get_diagnostics())
+                self._peers = self._discovery.get_peers()
+                self._sync_device_views()
+                self._refresh_peer_list()
+                self._set_status(f"Probe sent to {result['ip']}", tone="ok", auto_clear_ms=3500)
+                close()
+            except Exception as exc:
+                status_lbl.configure(text=str(exc), text_color=COLORS["error"])
+
+        btns = ctk.CTkFrame(win, fg_color="transparent")
+        btns.grid(row=6, column=0, columnspan=2, sticky="e", padx=18, pady=16)
+        ctk.CTkButton(btns, text="Cancel", width=90, fg_color=COLORS["card"], hover_color=COLORS["card_hover"],
+                      border_width=1, border_color=COLORS["border"], command=close).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(btns, text="Probe", width=90, fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+                      text_color="#04242B", command=submit).pack(side="left")
+        try:
+            win.protocol("WM_DELETE_WINDOW", close)
+        except Exception:
+            pass
+
     def _load_chat_history(self, peer_id: str) -> None:
         self._clear_chat_view()
-        history = self._chat_manager.get_history(peer_id)
+        view = self._view_for(peer_id)
+        bridge = self._bridge
+        if view and view.get("source") in ("local_bridge", "remote_bridge") and bridge is not None:
+            getter = getattr(bridge, "get_chat_history", None)
+            history = getter(peer_id, host_view=True) if callable(getter) else []
+        else:
+            history = self._chat_manager.get_history(peer_id)
         if not history:
             self._chat_empty.grid(row=0, column=0, sticky="n", pady=60)
             return
@@ -689,8 +1029,14 @@ class ConnectShareApp(*_DND_BASE):
     def _display_chat_message(self, message: dict) -> None:
         peer_id = message.get("peer_id")
         if peer_id != self._selected_peer_id:
-            self._set_status(f"New message from {message.get('sender_name', 'peer')}", tone="info", auto_clear_ms=2500)
+            if peer_id:
+                self._unread_peer_ids.add(str(peer_id))
+                self._refresh_peer_list()
+            source = "phone" if str(message.get("author_role")) in ("host", "mobile") else "peer"
+            self._set_status(f"New {source} message from {message.get('sender_name', 'peer')}",
+                             tone="info", auto_clear_ms=2500)
             return
+        self._unread_peer_ids.discard(str(peer_id))
         self._append_chat_bubble(message)
         self._scroll_chat_to_end()
 
@@ -698,10 +1044,10 @@ class ConnectShareApp(*_DND_BASE):
         peer_id = payload.get("peer_id")
         if peer_id != self._selected_peer_id:
             return
-        selected = self._selected_peer_id
-        if selected:
-            self._load_chat_history(selected)
         status = payload.get("status")
+        if payload.get("host_view") is not True:
+            # Core TCP delivery transitions are reflected from persisted history.
+            self._load_chat_history(str(peer_id))
         if status == "failed":
             err = payload.get("error") or "delivery failed"
             self._set_status(f"Message failed: {err}", tone="error")
@@ -710,10 +1056,29 @@ class ConnectShareApp(*_DND_BASE):
         if not self._selected_peer_id:
             self._set_status("Select a peer before sending a message.", tone="warn", auto_clear_ms=3000)
             return
+        view = self._view_for(self._selected_peer_id)
+        if view is not None and not view.get("can_chat", True):
+            self._set_status("This device is view-only (relayed through another host).", tone="warn")
+            return
         text = self._message_entry.get().strip()
         if not text:
             return
         self._message_entry.delete(0, "end")
+        bridge = self._bridge
+        if view and view.get("source") == "local_bridge" and bridge is not None:
+            sender = getattr(bridge, "send_chat_from_host", None)
+            if callable(sender):
+                try:
+                    result = sender(self._selected_peer_id, text) or {}
+                    status = result.get("status", "sent")
+                    self._set_status(
+                        f"Message queued for {view.get('username')} ({status})",
+                        tone="ok" if status == "sent" else "warn",
+                    )
+                    return
+                except Exception as exc:
+                    self._set_status(f"Could not send to phone: {exc}", tone="error")
+                    return
         self._chat_manager.send_message(self._selected_peer_id, text)
 
     def _send_file(self) -> None:
@@ -732,6 +1097,20 @@ class ConnectShareApp(*_DND_BASE):
         if not path.exists() or not path.is_file():
             self._set_status(f"File not found: {path}", tone="error")
             return
+        view = self._view_for(self._selected_peer_id)
+        bridge = self._bridge
+        if view and view.get("source") == "local_bridge" and bridge is not None:
+            share = getattr(bridge, "share_file_from_host", None)
+            if callable(share):
+                try:
+                    share(path, self._selected_peer_id)
+                    self._set_status(f"Shared {path.name} with {view.get('username')}", tone="ok")
+                except Exception as exc:
+                    self._set_status(f"Could not share with phone: {exc}", tone="error")
+                return
+        if view is not None and not view.get("can_send_file", True):
+            self._set_status("This device is view-only; files cannot be sent.", tone="warn")
+            return
         task_id = self._transfer_manager.send_file(self._selected_peer_id, path)
         if task_id:
             self._set_status(f"Queued transfer: {path.name}", tone="ok")
@@ -749,10 +1128,15 @@ class ConnectShareApp(*_DND_BASE):
         if not self._selected_peer_id:
             self._set_status("Select a peer before dropping files to send.", tone="warn", auto_clear_ms=3000)
             return
+        view = self._view_for(self._selected_peer_id)
+        mobile_target = bool(view and view.get("source") == "local_bridge")
         for p in paths:
             try:
                 path = Path(p)
                 if path.is_dir():
+                    if mobile_target:
+                        self._set_status("Phone shares accept files only; zip the folder first.", tone="warn")
+                        continue
                     self._transfer_manager.send_folder(self._selected_peer_id, path)
                     self._set_status(f"Queued folder: {path.name}", tone="ok")
                 else:
@@ -1013,6 +1397,13 @@ class ConnectShareApp(*_DND_BASE):
                                         font=_ui(11), text_color="#0B1220", image=None)
         self._wl_qr_label.pack(padx=10, pady=10)
 
+        diag_box = ctk.CTkFrame(win, fg_color=COLORS["card"], corner_radius=12)
+        diag_box.pack(fill="x", padx=20, pady=(0, 10))
+        ctk.CTkLabel(diag_box, text="DISCOVERY DIAGNOSTICS", font=_mono(9, "bold"), text_color=COLORS["muted"]).pack(anchor="w", padx=12, pady=(10, 2))
+        self._wl_diag = ctk.CTkLabel(diag_box, text="—", font=_mono(9), text_color=COLORS["text_secondary"],
+                                      justify="left", wraplength=460)
+        self._wl_diag.pack(anchor="w", padx=12, pady=(0, 10))
+
         token_box = ctk.CTkFrame(win, fg_color=COLORS["card"], corner_radius=12)
         token_box.pack(fill="x", padx=20, pady=(0, 10))
         ctk.CTkLabel(token_box, text="PAIRING TOKEN", font=_mono(9, "bold"), text_color=COLORS["muted"]).pack(anchor="w", padx=12, pady=(10, 2))
@@ -1121,8 +1512,36 @@ class ConnectShareApp(*_DND_BASE):
                 token = ""
             self._wl_token_label.configure(text=self._display_token(token))
             self._wl_reveal.configure(text="Hide" if getattr(self, "_wl_token_revealed", False) else "Reveal")
+            self._wl_diag.configure(text=self._discovery_diag_text())
         except (tk.TclError, Exception):
             return
+
+    def _discovery_diag_text(self) -> str:
+        diag = dict(self._last_diagnostics or {})
+        if not diag:
+            try:
+                diag = sanitized_diagnostics(self._discovery.get_diagnostics())
+                self._last_diagnostics = dict(diag)
+            except Exception:
+                diag = {}
+        if not diag:
+            return "Discovery diagnostics unavailable."
+        adapters = diag.get("interfaces") or []
+        targets = diag.get("broadcast_targets") or []
+        local_ip = diag.get("local_ip") or "unknown"
+        lines = [
+            f"Local IP: {local_ip}   UDP {diag.get('discovery_port', '?')} / TCP {diag.get('tcp_port', '?')}",
+            f"Adapters: {', '.join((a.get('name') or a.get('ip') or '?') + '=' + str(a.get('ip', '')) for a in adapters) or 'none'}",
+            f"Targets: {', '.join(targets) or 'none'}",
+        ]
+        if not adapters:
+            lines.append("No active non-loopback IPv4 adapter detected.")
+        if targets and all(t.startswith("127.") for t in targets):
+            lines.append("Loopback-only discovery (local-test mode).")
+        last_error = str(diag.get("last_broadcast_error") or "").strip()
+        if last_error:
+            lines.append(f"Last error: {last_error}")
+        return "\n".join(lines)
 
     def _display_token(self, token: str) -> str:
         if not token:

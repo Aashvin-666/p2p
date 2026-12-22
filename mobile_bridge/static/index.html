@@ -23,7 +23,9 @@ body{
 button,input,select{font:inherit;color:inherit}
 button{min-height:44px;border-radius:12px;border:1px solid var(--border);background:var(--card);padding:10px 14px;cursor:pointer}
 button:active{transform:translateY(1px)}
+button:disabled{opacity:.55;cursor:not-allowed}
 button.primary{background:var(--cyan);border-color:var(--cyan);color:#04242B;font-weight:700}
+button.violet{background:#221C44;border-color:#40347D;color:#D6CCFF}
 button.ghost{background:transparent}
 button.danger{background:#3A1E24;border-color:#5A2832;color:#FCA5A5}
 button.small{min-height:38px;padding:6px 10px;font-size:12px}
@@ -53,12 +55,13 @@ input,select{width:100%;min-height:44px;border-radius:12px;border:1px solid var(
 #host-sub{font-size:10px;color:var(--muted)}
 .dot{width:10px;height:10px;border-radius:50%;background:var(--error);flex:0 0 auto;box-shadow:0 0 8px rgba(239,68,68,.5)}
 .dot.on{background:var(--online);box-shadow:0 0 8px rgba(16,185,129,.6)}
+.dot.stale{background:var(--pending);box-shadow:0 0 8px rgba(245,158,11,.5)}
 #toast{
   background:#14233A;border-left:3px solid var(--cyan);color:var(--text);
   padding:0 14px;font-size:12px;max-height:0;overflow:hidden;transition:max-height .18s ease,padding .18s ease;
   flex:0 0 auto;
 }
-#toast.show{max-height:80px;padding:10px 14px;border-bottom:1px solid var(--border)}
+#toast.show{max-height:100px;padding:10px 14px;border-bottom:1px solid var(--border)}
 #toast.err{border-left-color:var(--error);color:#FCA5A5}
 main{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch;padding:12px 12px 18px}
 .view{display:none}
@@ -67,16 +70,22 @@ main{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch
 .card.pin{border-color:var(--cyan);background:linear-gradient(160deg,#10263A,#131E33)}
 .row{display:flex;align-items:center;gap:10px;min-width:0}
 .row .grow{flex:1;min-width:0}
-.title{font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.sub{font-size:11px;color:var(--muted);margin-top:3px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.badge{font-size:10px;padding:3px 8px;border-radius:999px;border:1px solid var(--border);color:var(--muted);white-space:nowrap}
+.title{font-weight:700;overflow-wrap:anywhere;word-break:break-word}
+.sub{font-size:11px;color:var(--muted);margin-top:3px;overflow-wrap:anywhere;word-break:break-word}
+.badge{display:inline-block;font-size:10px;padding:3px 8px;border-radius:999px;border:1px solid var(--border);color:var(--muted);white-space:nowrap}
 .badge.on{color:var(--online);border-color:#1E6B54}
 .badge.off{color:var(--error);border-color:#6B2E2E}
 .badge.pending{color:var(--pending);border-color:#6B5420}
-.badge.failed{color:var(--error);border-color:#6B2E2E}
+.badge.mobile{color:#D6CCFF;border-color:#4C3D93;background:#1A1533}
+.badge.desktop{color:#9FF6FF;border-color:#1E6B7A;background:#0B2B34}
+.badge.view{color:#C9BEFF;border-color:#3A2D7A;background:#161331}
 .section-title{font-size:10px;letter-spacing:.14em;color:var(--dim);margin:16px 2px 8px}
+.section-row{display:flex;align-items:center;gap:8px;margin:14px 2px 8px}
+.section-row .section-title{margin:0;flex:1}
 .actions{display:flex;gap:8px;margin-top:10px;flex-wrap:wrap}
-.actions button{flex:1;min-width:92px}
+.actions button{flex:1 1 92px;min-width:88px}
+.scan-row{display:flex;gap:8px;margin-top:10px}
+.scan-row button{flex:1}
 #chat-view{display:flex;flex-direction:column;height:100%;min-height:0;padding:0}
 #chat-head{flex:0 0 auto;padding:10px 4px 12px;display:flex;align-items:center;gap:8px}
 #chat-stream{flex:1 1 auto;overflow-y:auto;min-height:0;padding:4px 2px 10px;display:flex;flex-direction:column;gap:8px}
@@ -95,6 +104,10 @@ main{flex:1 1 auto;min-height:0;overflow-y:auto;-webkit-overflow-scrolling:touch
 .file-meta{font-size:11px;color:var(--muted);margin-top:6px;word-break:break-all}
 .download-link{display:inline-flex;align-items:center;justify-content:center;text-decoration:none;min-height:44px;padding:8px 14px;border-radius:12px;background:#16283A;border:1px solid var(--border);color:var(--text);font-size:13px}
 .empty{text-align:center;color:var(--dim);font-size:13px;padding:26px 10px}
+.sheet-back{position:fixed;inset:0;background:rgba(3,7,14,.78);z-index:40;display:flex;align-items:flex-end;justify-content:center}
+.sheet{width:100%;max-width:520px;background:var(--panel);border:1px solid var(--border);border-bottom:0;border-radius:20px 20px 0 0;padding:18px 16px calc(20px + env(safe-area-inset-bottom))}
+.sheet h2{font-size:16px;margin:0 0 10px}
+.sheet .row buttons{flex:0 0 auto}
 nav{
   flex:0 0 auto;display:grid;grid-template-columns:repeat(3,1fr);
   background:var(--panel);border-top:1px solid var(--border);
@@ -105,6 +118,8 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
 @media (min-width:720px){
   main{max-width:760px;width:100%;margin:0 auto}
   #app{max-width:820px;margin:0 auto;border-left:1px solid var(--border);border-right:1px solid var(--border)}
+  .sheet-back{align-items:center}
+  .sheet{border-bottom:1px solid var(--border);border-radius:20px}
 }
 </style>
 </head>
@@ -126,6 +141,7 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
   <header id="conn-bar">
     <span id="ws-dot" class="dot" title="WebSocket status"></span>
     <div class="grow"><div id="host-name">ConnectShare</div><div id="host-sub" class="mono">connecting…</div></div>
+    <button id="profile-btn" class="ghost small">Device</button>
     <button id="logout-btn" class="ghost small">Log out</button>
   </header>
   <div id="toast"></div>
@@ -134,16 +150,18 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
     <section id="nodes-view" class="view active">
       <div class="section-title">THIS LAPTOP</div>
       <div id="host-card" class="card pin"></div>
-      <div class="section-title">DISCOVERED LAN NODES</div>
+      <div class="section-row"><div class="section-title">CONNECTED MOBILE DEVICES</div><button id="ip-btn" class="small violet">+ IP</button></div>
+      <div id="mobile-list"></div>
+      <div class="section-row"><div class="section-title">LAN DESKTOPS</div></div>
       <div id="peer-list"></div>
-      <button id="scan-btn" class="ghost" style="width:100%">Scan network again</button>
+      <div class="scan-row"><button id="scan-btn" class="ghost">Scan Network</button></div>
     </section>
 
     <section id="chat-view" class="view">
-      <div id="chat-head"><span class="dot on"></span><div id="chat-peer" class="grow title">No node selected</div></div>
+      <div id="chat-head"><span id="chat-dot" class="dot on"></span><div id="chat-peer" class="grow title">No node selected</div><div id="chat-kind"></div></div>
       <div id="chat-stream"></div>
       <div id="composer">
-        <input id="msg-input" placeholder="Encrypted message…" autocomplete="off">
+        <input id="msg-input" placeholder="Message…" autocomplete="off">
         <button id="send-btn" class="primary">Send</button>
       </div>
     </section>
@@ -156,8 +174,9 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
       </div>
       <div class="section-title">LIVE TRANSFERS</div>
       <div id="transfer-list"></div>
-      <div class="section-title">DOWNLOADS ON LAPTOP</div>
-      <div class="row" style="margin-bottom:10px"><div class="grow sub">Files received by this laptop</div><button id="refresh-dl" class="small">Refresh</button></div>
+      <div class="section-title">SHARED FROM LAPTOP</div>
+      <div id="shared-list"></div>
+      <div class="section-row"><div class="section-title">DOWNLOADS ON LAPTOP</div><button id="refresh-dl" class="small">Refresh</button></div>
       <div id="download-list"></div>
     </section>
   </main>
@@ -169,16 +188,35 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
   </nav>
 </div>
 
+<div id="profile-sheet" class="sheet-back hidden">
+  <div class="sheet">
+    <h2>This device</h2>
+    <div class="field"><label for="device-name-input">Device Name</label><input id="device-name-input" maxlength="48" autocomplete="off"></div>
+    <div class="field"><label for="username-input">Display Name</label><input id="username-input" maxlength="32" autocomplete="off"></div>
+    <div class="actions"><button id="device-save" class="primary">Save</button><button id="device-close" class="ghost">Close</button></div>
+  </div>
+</div>
+
+<div id="ip-sheet" class="sheet-back hidden">
+  <div class="sheet">
+    <h2>Add peer by IP</h2>
+    <div class="field"><label for="ip-input">IPv4 Address</label><input id="ip-input" inputmode="decimal" placeholder="192.168.1.25" autocomplete="off"></div>
+    <div class="field"><label for="tcp-input">TCP Port (optional)</label><input id="tcp-input" inputmode="numeric" placeholder="52525"></div>
+    <div class="field"><label for="udp-input">Discovery Port (optional)</label><input id="udp-input" inputmode="numeric" placeholder="52526"></div>
+    <div class="actions"><button id="ip-probe" class="primary">Probe</button><button id="ip-close" class="ghost">Close</button></div>
+  </div>
+</div>
+
 <script>
 (function(){
   "use strict";
-  var S={me:null,peers:[],selected:null,target:"host",ws:null,retry:0,intentional:false,transfers:{},downloads:[]};
+  var S={me:null,peers:[],selected:null,target:"host",ws:null,retry:0,intentional:false,transfers:{},downloads:[],shared:[]};
   var $=function(id){return document.getElementById(id);};
 
   function el(tag,cls,text){var n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined&&text!==null)n.textContent=String(text);return n;}
   function fmtSize(n){n=Number(n||0);var u=["B","KB","MB","GB","TB"],i=0;while(n>=1024&&i<u.length-1){n/=1024;i++;}return (i===0?String(Math.round(n)):n.toFixed(1))+" "+u[i];}
   function toast(msg,isErr){var t=$("toast");t.textContent=msg||"";t.className=msg?("show"+(isErr?" err":"")):"";}
-  function badge(text,kind){var b=el("span","badge"+(kind?" "+kind:""),text);return b;}
+  function badge(text,kind){return el("span","badge"+(kind?" "+kind:""),text);}
 
   function api(path,opts){
     opts=opts||{};opts.credentials="same-origin";
@@ -195,9 +233,7 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
     $("app").classList.add("hidden");$("pair-screen").classList.remove("hidden");
     $("pair-error").textContent=msg||"";$("ws-dot").className="dot";
   }
-  function showApp(){
-    $("pair-screen").classList.add("hidden");$("app").classList.remove("hidden");
-  }
+  function showApp(){$("pair-screen").classList.add("hidden");$("app").classList.remove("hidden");}
 
   function pair(){
     var token=$("pair-token").value.trim();$("pair-error").textContent="";
@@ -211,6 +247,8 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
       S.me=me;
       $("host-name").textContent=(me.device_name||"Laptop")+" · "+(me.username||"");
       $("host-sub").textContent=me.lan_ip+":"+me.web_port+"  ·  TCP "+me.tcp_port+"  ·  UDP "+me.discovery_port;
+      $("device-name-input").value=me.my_device_name||"Mobile Browser";
+      $("username-input").value=me.my_username||"Phone";
       return refreshAll();
     }).then(connectWS).catch(function(e){if(e.status!==401)toast(e.message||"Could not load host info",true);});
   }
@@ -221,39 +259,32 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
     var ws;
     try{ws=new WebSocket(scheme+"://"+location.host+"/ws");}catch(e){scheduleReconnect();return;}
     S.ws=ws;
-    ws.onopen=function(){
-      $("ws-dot").className="dot on";S.retry=0;
-      refreshAll();
-    };
-    ws.onmessage=function(ev){
-      var msg;try{msg=JSON.parse(ev.data);}catch(e){return;}
-      handleEvent(msg&&msg.type,msg&&msg.payload||{});
-    };
+    ws.onopen=function(){$("ws-dot").className="dot on";S.retry=0;refreshAll();};
+    ws.onmessage=function(ev){var msg;try{msg=JSON.parse(ev.data);}catch(e){return;}handleEvent(msg&&msg.type,msg&&msg.payload||{});};
     ws.onclose=function(){if(S.ws===ws)S.ws=null;$("ws-dot").className="dot";if(!S.intentional)scheduleReconnect();};
     ws.onerror=function(){try{ws.close();}catch(e){}};
   }
-  function scheduleReconnect(){
-    var wait=Math.min(15000,1000*Math.pow(2,S.retry++));
-    setTimeout(function(){if(!S.intentional)connectWS();},wait);
-  }
+  function scheduleReconnect(){var wait=Math.min(15000,1000*Math.pow(2,S.retry++));setTimeout(function(){if(!S.intentional)connectWS();},wait);}
 
   function handleEvent(type,p){
-    if(type==="peers_update"){renderPeers(p.peers||[]);populateTargets();return;}
+    if(type==="peers_update"){S.peers=p.peers||[];renderPeers(S.peers);populateTargets();return;}
     if(type==="chat_message"){
       if(S.selected&&p.peer_id===S.selected){appendBubble(p);var s=$("chat-stream");s.scrollTop=s.scrollHeight;}
-      else toast("New message from "+(p.sender_name||"a peer"));
+      else toast("New message from "+(p.sender_name||"a device"));
       return;
     }
     if(type==="chat_status"){if(S.selected&&p.peer_id===S.selected)loadChat(S.selected);return;}
     if(type==="transfer_update"){S.transfers[p.task_id]=p;renderTransfers();return;}
+    if(type==="mobile_share"){refreshShared();toast("New file shared from laptop");return;}
     if(type==="status"){toast(p.message||"");return;}
     if(type==="auth_error"){toast(p.reason||"Security notice",true);return;}
   }
 
-  function refreshAll(){return Promise.all([refreshPeers(),refreshTransfers(),refreshDownloads()]);}
+  function refreshAll(){return Promise.all([refreshPeers(),refreshTransfers(),refreshDownloads(),refreshShared()]);}
   function refreshPeers(){return api("/api/peers").then(function(d){S.peers=d.peers||[];renderPeers(S.peers);populateTargets();}).catch(function(){});}
   function refreshTransfers(){return api("/api/transfers").then(function(d){(d.transfers||[]).forEach(function(t){S.transfers[t.task_id]=t;});renderTransfers();}).catch(function(){});}
   function refreshDownloads(){return api("/api/downloads").then(function(d){S.downloads=d.downloads||[];renderDownloads();}).catch(function(){});}
+  function refreshShared(){return api("/api/shared").then(function(d){S.shared=d.shared||[];renderShared();}).catch(function(){});}
 
   function tab(name){
     ["nodes","chat","files"].forEach(function(n){
@@ -262,55 +293,87 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
     });
   }
 
+  function statusKind(p){return p.status==="online"?"on":(p.status==="stale"?"pending":"off");}
+  function statusDot(p){var d=el("span","dot"+(p.status==="online"?" on":(p.status==="stale"?" stale":"")));d.title=p.status;return d;}
+  function peerBadge(p){
+    if(p.device_type==="mobile")return badge("MOBILE","mobile");
+    return badge(p.device_type==="host"?"HOST":"DESKTOP","desktop");
+  }
+
   function renderPeers(peers){
     var host=$("host-card");host.replaceChildren();
     var row=el("div","row");
-    var grow=el("div","grow");grow.appendChild(el("div","title","This Laptop (Direct Drop)"));
+    var grow=el("div","grow");
+    grow.appendChild(el("div","title","This Laptop"));
     grow.appendChild(el("div","sub mono",(S.me?S.me.device_name:"laptop")+" · files land in Downloads"));
-    row.appendChild(grow);row.appendChild(badge("READY","on"));host.appendChild(row);
+    row.appendChild(grow);row.appendChild(el("span","dot on"));host.appendChild(row);
     var acts=el("div","actions");
-    var b=el("button","primary small","Send files");b.onclick=function(){S.target="host";$("file-target").value="host";tab("files");};acts.appendChild(b);
+    var chat=el("button","primary small","Chat");chat.onclick=function(){selectChat("host");};acts.appendChild(chat);
+    var files=el("button","small","Send files");files.onclick=function(){S.target="host";$("file-target").value="host";tab("files");};acts.appendChild(files);
     host.appendChild(acts);
 
-    var list=$("peer-list");list.replaceChildren();
-    if(!peers.length){list.appendChild(el("div","card empty","No LAN peers discovered yet."));return;}
-    peers.forEach(function(p){
-      var card=el("div","card");
-      var r=el("div","row");var g=el("div","grow");
-      g.appendChild(el("div","title",p.username||p.device_name||"Peer"));
-      g.appendChild(el("div","sub mono",(p.device_name||"")+" · "+p.ip+":"+p.tcp_port));
-      r.appendChild(g);r.appendChild(badge(p.status==="online"?"ONLINE":"OFFLINE",p.status==="online"?"on":"off"));
-      card.appendChild(r);
-      var a=el("div","actions");
-      var chat=el("button","small","Chat");chat.disabled=p.status!=="online";
-      chat.onclick=function(){selectChat(p.peer_id);};
-      var send=el("button","small primary","Send file");send.disabled=p.status!=="online";
-      send.onclick=function(){S.target=p.peer_id;$("file-target").value=p.peer_id;tab("files");};
-      a.appendChild(chat);a.appendChild(send);card.appendChild(a);
-      list.appendChild(card);
-    });
+    var mobiles=$("mobile-list");mobiles.replaceChildren();
+    var lans=$("peer-list");lans.replaceChildren();
+    var mobileItems=peers.filter(function(p){return p.device_type==="mobile";});
+    var lanItems=peers.filter(function(p){return p.device_type!=="mobile"&&p.source!=="self_host";});
+    if(!mobileItems.length)mobiles.appendChild(el("div","card empty","No paired phones available."));
+    mobileItems.forEach(function(p){lans.appendChild;mobiles.appendChild(peerCard(p));});
+    if(!lanItems.length)lans.appendChild(el("div","card empty","No LAN peers discovered yet."));
+    lanItems.forEach(function(p){lans.appendChild(peerCard(p));});
+  }
+
+  function peerCard(p){
+    var card=el("div","card");var r=el("div","row");var g=el("div","grow");
+    g.appendChild(el("div","title",p.username||p.device_name||"Peer"));
+    g.appendChild(el("div","sub",p.device_name||p.peer_id));
+    var meta=el("div","sub mono");
+    var detail=(p.source==="local_bridge"?"via this laptop":(p.via_host_name||("just now")));
+    meta.textContent=detail+" · last seen "+(p.last_seen_age||"just now");
+    g.appendChild(meta);
+    r.appendChild(g);r.appendChild(peerBadge(p));r.appendChild(statusDot(p));card.appendChild(r);
+    var a=el("div","actions");
+    var chat=el("button","small","Chat");chat.disabled=!p.can_chat;
+    chat.onclick=function(){selectChat(p.peer_id);};a.appendChild(chat);
+    var send=el("button","small primary","Send file");send.disabled=!p.can_send_file;
+    send.onclick=function(){S.target=p.peer_id;$("file-target").value=p.peer_id;tab("files");};a.appendChild(send);
+    if(!p.can_chat)a.appendChild(el("div","sub","View only"));
+    card.appendChild(a);return card;
   }
 
   function populateTargets(){
     var sel=$("file-target");var previous=S.target||"host";sel.replaceChildren();
     var o=el("option",null,"This Laptop (Direct Drop)");o.value="host";sel.appendChild(o);
     S.peers.forEach(function(p){
-      var opt=el("option",null,(p.username||p.device_name||p.peer_id)+(p.status==="online"?"":" (offline)"));
-      opt.value=p.peer_id;sel.appendChild(opt);
+      if(!p.can_send_file)return;
+      var label=(p.username||p.device_name||p.peer_id)+(p.status==="online"?"":" ("+p.status+")");
+      var opt=el("option",null,label);opt.value=p.peer_id;sel.appendChild(opt);
     });
-    sel.value=previous;S.target=sel.value;
+    if(Array.prototype.some.call(sel.options,function(x){return x.value===previous;}))sel.value=previous;
+    else sel.value="host";
+    S.target=sel.value;
   }
 
   function selectChat(peerId){
     S.selected=peerId;var p=S.peers.filter(function(x){return x.peer_id===peerId;})[0];
-    $("chat-peer").textContent=p?(p.username+" · "+p.ip+":"+p.tcp_port):peerId;
+    if(peerId==="host"){
+      $("chat-peer").textContent="This Laptop";$("chat-kind").replaceChildren(peerBadge({device_type:"host"}));$("chat-dot").className="dot on";
+    }else if(p){
+      $("chat-peer").textContent=p.username+" · "+p.device_name;
+      $("chat-kind").replaceChildren(peerBadge(p));
+      $("chat-dot").className="dot"+(p.status==="online"?" on":(p.status==="stale"?" stale":""));
+    }else{
+      $("chat-peer").textContent=peerId;$("chat-kind").replaceChildren();$("chat-dot").className="dot";
+    }
+    var composer=$("composer");
+    if(p&&!p.can_chat){$("msg-input").disabled=true;$("send-btn").disabled=true;$("msg-input").placeholder="Connected via "+(p.via_host_name||"host")+" (view only)";}
+    else{$("msg-input").disabled=false;$("send-btn").disabled=false;$("msg-input").placeholder="Message…";}
     $("chat-stream").replaceChildren();tab("chat");loadChat(peerId);
   }
   function loadChat(peerId){
     if(!peerId)return;
     api("/api/peers/"+encodeURIComponent(peerId)+"/messages").then(function(d){
       var stream=$("chat-stream");stream.replaceChildren();
-      (d.messages||[]).forEach(function(m){if(m.peer_id===peerId)appendBubble(m);});
+      (d.messages||[]).forEach(function(m){appendBubble(m);});
       stream.scrollTop=stream.scrollHeight;
     }).catch(function(e){toast(e.message||"Could not load chat",true);});
   }
@@ -319,14 +382,13 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
     var b=el("div","bubble"+(out?" out":""));
     if(!out)b.appendChild(el("div","sender",m.sender_name||"Peer"));
     b.appendChild(el("div","text",m.content||""));
-    var meta=el("div","meta");
-    meta.appendChild(el("span","mono",m.timestamp||""));
+    var meta=el("div","meta");meta.appendChild(el("span","mono",m.timestamp||""));
     var kind=m.status==="failed"?"failed":(m.status==="pending"?"pending":"");
     if(m.status)meta.appendChild(badge(m.status.toUpperCase(),kind));
     b.appendChild(meta);$("chat-stream").appendChild(b);
   }
   function sendMessage(){
-    if(!S.selected){toast("Select a peer in Nodes first.",true);return;}
+    if(!S.selected){toast("Select a device in Nodes first.",true);return;}
     var input=$("msg-input"),text=input.value.trim();if(!text)return;
     api("/api/peers/"+encodeURIComponent(S.selected)+"/messages",{method:"POST",json:{text:text}})
       .then(function(){input.value="";loadChat(S.selected);})
@@ -363,15 +425,18 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
   function renderDownloads(){
     var list=$("download-list");list.replaceChildren();
     if(!S.downloads.length){list.appendChild(el("div","card empty","No downloads on this laptop yet."));return;}
-    S.downloads.forEach(function(d){
-      var card=el("div","card");var r=el("div","row");var g=el("div","grow");
-      g.appendChild(el("div","title",d.filename));
-      g.appendChild(el("div","sub mono",fmtSize(d.size)+" · "+new Date(d.modified*1000).toLocaleString()));
-      r.appendChild(g);
-      var a=el("a","download-link","Download");
-      a.href="/api/downloads/"+encodeURIComponent(d.filename);a.setAttribute("download",d.filename);
-      r.appendChild(a);card.appendChild(r);list.appendChild(card);
-    });
+    S.downloads.forEach(function(d){list.appendChild(fileRow(d.filename,fmtSize(d.size)+" · "+new Date(d.modified*1000).toLocaleString(),"/api/downloads/"+encodeURIComponent(d.filename),d.filename));});
+  }
+  function renderShared(){
+    var list=$("shared-list");list.replaceChildren();
+    if(!S.shared.length){list.appendChild(el("div","card empty","Nothing shared from the laptop yet."));return;}
+    S.shared.forEach(function(d){list.appendChild(fileRow(d.filename,fmtSize(d.size)+" · "+new Date(d.created_at*1000).toLocaleString(),d.url,d.filename));});
+  }
+  function fileRow(name,sub,href,downloadName){
+    var card=el("div","card");var r=el("div","row");var g=el("div","grow");
+    g.appendChild(el("div","title",name));g.appendChild(el("div","sub mono",sub));r.appendChild(g);
+    var a=el("a","download-link","Download");a.href=href;a.setAttribute("download",downloadName);r.appendChild(a);
+    card.appendChild(r);return card;
   }
 
   function uploadFiles(files){
@@ -407,14 +472,37 @@ nav button.active{color:var(--cyan);border-top-color:var(--cyan)}
   $("tab-nodes").onclick=function(){tab("nodes");};
   $("tab-chat").onclick=function(){tab("chat");};
   $("tab-files").onclick=function(){tab("files");};
-  $("scan-btn").onclick=function(){api("/api/peers/scan",{method:"POST"}).then(function(d){S.peers=d.peers||[];renderPeers(S.peers);populateTargets();toast("Scan complete");}).catch(function(e){toast(e.message||"Scan failed",true);});};
+  $("scan-btn").onclick=function(){
+    var btn=$("scan-btn"),old=btn.textContent;btn.disabled=true;btn.textContent="Scanning…";
+    api("/api/peers/scan",{method:"POST"}).then(function(d){
+      S.peers=d.peers||[];renderPeers(S.peers);populateTargets();
+      var c=d.counts||{};toast("Scanned "+(c.targets||0)+" target(s) — "+(c.desktops||0)+" desktop, "+(c.mobiles||0)+" mobile online");
+    }).catch(function(e){toast(e.message||"Scan failed",true);}).then(function(){btn.disabled=false;btn.textContent=old;});
+  };
+  $("ip-btn").onclick=function(){$("ip-sheet").classList.remove("hidden");$("ip-input").focus();};
+  $("ip-close").onclick=function(){$("ip-sheet").classList.add("hidden");};
+  $("ip-probe").onclick=function(){
+    var payload={ip:$("ip-input").value.trim()};
+    var tcp=$("tcp-input").value.trim(),udp=$("udp-input").value.trim();
+    if(tcp)payload.tcp_port=Number(tcp);if(udp)payload.discovery_port=Number(udp);
+    api("/api/peers/manual",{method:"POST",json:payload}).then(function(d){
+      S.peers=d.peers||[];renderPeers(S.peers);populateTargets();$("ip-sheet").classList.add("hidden");toast("Probed "+payload.ip);
+    }).catch(function(e){toast(e.message||"Probe failed",true);});
+  };
+  $("profile-btn").onclick=function(){$("profile-sheet").classList.remove("hidden");$("device-name-input").focus();};
+  $("device-close").onclick=function(){$("profile-sheet").classList.add("hidden");};
+  $("device-save").onclick=function(){
+    api("/api/me/device",{method:"POST",json:{device_name:$("device-name-input").value,username:$("username-input").value}})
+      .then(function(){return api("/api/me");}).then(function(me){
+        S.me=me;$("host-name").textContent=(me.device_name||"Laptop")+" · "+(me.username||"");$("profile-sheet").classList.add("hidden");toast("Device name saved");
+      }).catch(function(e){toast(e.message||"Could not save device name",true);});
+  };
   $("send-btn").onclick=sendMessage;
   $("msg-input").addEventListener("keydown",function(e){if(e.key==="Enter"){e.preventDefault();sendMessage();}});
   $("file-input").addEventListener("change",function(){if(this.files&&this.files.length)uploadFiles(this.files);});
   $("file-target").addEventListener("change",function(){S.target=this.value;});
   $("refresh-dl").onclick=function(){refreshDownloads().then(function(){toast("Downloads refreshed");});};
 
-  // Strip a pairing token from the URL bar/history even if a raw link was used.
   var initialToken=new URLSearchParams(location.search).get("t");
   if(location.search){history.replaceState({},"",location.pathname);}
   if(initialToken){

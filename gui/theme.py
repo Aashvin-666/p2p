@@ -25,6 +25,9 @@ COLORS = {
     "bubble_in": "#131E33",
     "bubble_out": "#0A2E3A",
     "selection": "#12324A",
+    "desktop_badge": "#9FF6FF",
+    "mobile_badge": "#C9BEFF",
+    "view_only": "#8B7FD4",
 }
 
 FONT_UI = "Segoe UI"
